@@ -126,6 +126,8 @@ final class ServiceManager {
     var detectionCount = 0
     var inertLaunchSucceeds = false
     var launchAnswersAsHarness = true
+    var launchListenerPID: Int32? = nil   // nil: the stand-in child itself answers
+    var launchListenerUnidentified = false
     var detectedDshVersion: String? = "test"
     var installedVersionAfterLaunch: String?
     var installedVersionOnNextProbe: String?
@@ -164,7 +166,7 @@ final class ServiceManager {
         launchCount += 1
         guard inertLaunchSucceeds else { throw NSError(domain: "IsolatedTestLaunch", code: 1) }
         let process = Process() // Never run: PID 0 stands in for the launched child.
-        observedPID = process.processIdentifier
+        observedPID = launchListenerUnidentified ? nil : (launchListenerPID ?? process.processIdentifier)
         listening = true
         if launchAnswersAsHarness { ProbeTransport.body = "dsh web" }
         if let installedVersionAfterLaunch {
@@ -735,6 +737,54 @@ expect(unreadyCallbacks.count == 1 && unready.snapshot.phase == .error
 expect(ServiceManager.failedLaunchCleanups == 1, "unready own child was not torn down exactly once")
 ProbeTransport.body = "dsh web"
 print("PASS unready own child reports serviceNotReady, not a port conflict")
+
+// Another program's PID answers on the port our child was launched at: the
+// rewritten branch must still name that PID as a port conflict.
+let squatted = ServiceManager()
+squatted.clearManagedRecord()
+squatted.listening = false
+squatted.inertLaunchSucceeds = true
+squatted.launchAnswersAsHarness = false
+squatted.launchListenerPID = 8888
+squatted.detectedDshVersion = versionA
+squatted.snapshot.dshPath = "/fake/dsh"
+squatted.snapshot.dshVersion = versionA
+ProbeTransport.body = "<title>nginx</title>"
+var squattedCallbacks: [Bool] = []
+squatted.startService { success, message in
+    squattedCallbacks.append(success)
+    expect(!success && message == "portUsedByPID",
+           "foreign listener PID was not reported as a port conflict: \(message ?? "nil")")
+}
+pump(until: { !squattedCallbacks.isEmpty }, seconds: 20)
+expect(squattedCallbacks.count == 1 && squatted.snapshot.phase == .portConflict
+       && squatted.snapshot.pid == 8888 && !squatted.snapshot.isManaged,
+       "other-PID port conflict lost its phase or PID")
+print("PASS a listener with another PID is still reported as used by that PID")
+
+// The stand-in child is never run, so it reports as not running: an
+// unidentified listener that outlives it is foreign and keeps the old wording.
+let unidentified = ServiceManager()
+unidentified.clearManagedRecord()
+unidentified.listening = false
+unidentified.inertLaunchSucceeds = true
+unidentified.launchAnswersAsHarness = false
+unidentified.launchListenerUnidentified = true
+unidentified.detectedDshVersion = versionA
+unidentified.snapshot.dshPath = "/fake/dsh"
+unidentified.snapshot.dshVersion = versionA
+ProbeTransport.body = "<title>nginx</title>"
+var unidentifiedCallbacks: [Bool] = []
+unidentified.startService { success, message in
+    unidentifiedCallbacks.append(success)
+    expect(!success && message == "portAlreadyInUse",
+           "unidentified listener after the child exited was not reported as a port in use: \(message ?? "nil")")
+}
+pump(until: { !unidentifiedCallbacks.isEmpty }, seconds: 20)
+expect(unidentifiedCallbacks.count == 1 && unidentified.snapshot.phase == .portConflict
+       && unidentified.snapshot.pid == nil && !unidentified.snapshot.isManaged,
+       "unidentified listener after the child exited lost its port-conflict phase")
+print("PASS an unidentified listener that outlives the child stays a port conflict")
 '''
 program = (header + "enum Key: String { case " + ", ".join(keys) + " }\n"
            + "func L(_ key: Key, _ values: [String: String] = [:]) -> String { key.rawValue }\n"

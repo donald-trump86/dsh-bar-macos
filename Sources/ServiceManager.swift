@@ -1276,11 +1276,14 @@ final class ServiceManager {
                         self.clearManagedRecord()
                         // The child we just spawned owns the listener but never
                         // answered as the harness: it is unready, not a squatter.
-                        guard let pid, pid != process.processIdentifier else {
-                            let message = L(.serviceNotReady, ["port": "\(currentPort)"])
+                        // An unidentified listener is only ours while the child
+                        // is still alive; once it has exited, someone else owns the port.
+                        guard pid == process.processIdentifier || (pid == nil && process.isRunning) else {
+                            let message = pid.map { L(.portUsedByPID, ["port": "\(currentPort)", "pid": "\($0)"]) }
+                                ?? L(.portAlreadyInUse, ["port": "\(currentPort)"])
                             self.updateSnapshot {
-                                $0.phase = .error
-                                $0.pid = nil
+                                $0.phase = .portConflict
+                                $0.pid = pid
                                 $0.startedAt = nil
                                 $0.message = message
                                 $0.isManaged = false
@@ -1288,10 +1291,10 @@ final class ServiceManager {
                             completion(false, message)
                             return
                         }
-                        let message = L(.portUsedByPID, ["port": "\(currentPort)", "pid": "\(pid)"])
+                        let message = L(.serviceNotReady, ["port": "\(currentPort)"])
                         self.updateSnapshot {
-                            $0.phase = .portConflict
-                            $0.pid = pid
+                            $0.phase = .error
+                            $0.pid = nil
                             $0.startedAt = nil
                             $0.message = message
                             $0.isManaged = false
