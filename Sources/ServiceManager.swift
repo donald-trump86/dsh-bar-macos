@@ -1430,7 +1430,11 @@ final class ServiceManager {
                 // All failed probes must tear down our newly spawned Web on
                 // this background queue before dropping its persisted identity.
                 // Otherwise a TERM-ignoring process also strands the logger lock.
-                if case let .harness(pid, _) = finalProbe, pid == process.processIdentifier {
+                // `lsof` can come back without a listener PID although the harness
+                // answered. Then a child of ours that is still alive is the only
+                // candidate listener, so keep it rather than kill a healthy Web.
+                if case let .harness(pid, _) = finalProbe,
+                   pid == process.processIdentifier || (pid == nil && process.isRunning) {
                     // Our real Web owns the listener; keep it and its logger.
                 } else {
                     Self.terminateFailedLaunch(process)
@@ -1442,7 +1446,13 @@ final class ServiceManager {
                     self.launchedLogWriter = logger
                     switch finalProbe {
                     case let .harness(pid, detectedStart):
-                        guard pid == process.processIdentifier else {
+                        // An unidentified listener is only ours while the child
+                        // we spawned is still alive; once it has exited, someone
+                        // else owns the port.
+                        // An unidentified listener is only ours while the child
+                        // we spawned is still alive; once it has exited, someone
+                        // else owns the port.
+                        guard pid == process.processIdentifier || (pid == nil && process.isRunning) else {
                             self.clearManagedRecord()
                             let message = L(.portServedByOther, ["port": "\(currentPort)"])
                             self.updateSnapshot {
