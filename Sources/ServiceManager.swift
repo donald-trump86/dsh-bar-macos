@@ -111,6 +111,9 @@ final class ServiceManager {
     private enum ProbeResult {
         case harness(pid: Int32?, startedAt: Date?)
         case foreign(pid: Int32?)
+        /// The port gate could not answer. Nothing here says whether the
+        /// service is up or down, so this must never read as a free port.
+        case indeterminate(pid: Int32?)
         case unavailable
 
         var isHarness: Bool {
@@ -398,7 +401,17 @@ final class ServiceManager {
         // spends most of its life in — a refused connect answers the only
         // question the poll has, for the cost of one syscall instead of a
         // process spawn per tick.
-        guard isPortListening(port) else { return .unavailable }
+        switch portGate(port) {
+        case .closed:
+            return .unavailable
+        case .inconclusive:
+            // A refusal is the only verdict that means "nobody is listening".
+            // Anything else (a transient connect error, a poll timeout) leaves
+            // the question open, and the listener PID is the only evidence.
+            return .indeterminate(pid: listenerPID(on: port))
+        case .open:
+            break
+        }
 
         guard let url = URL(string: "http://127.0.0.1:\(port)") else {
             return .foreign(pid: nil)
@@ -486,6 +499,11 @@ final class ServiceManager {
                     ?? L(.portAlreadyInUse, ["port": "\(port)"])
                 $0.isManaged = false
             }
+        case .indeterminate:
+            // Not evidence of anything: a service that is running stays
+            // running and a stopped one stays stopped. (The grace period that
+            // turns a long run of these into a verdict is not in yet.)
+            return
         case .unavailable:
             if snapshot.isRunning, consecutiveProbeMisses < 1 {
                 consecutiveProbeMisses += 1
@@ -516,15 +534,27 @@ final class ServiceManager {
         }
     }
 
-    /// One `connect()` answers "is anybody listening here?" without a fork.
-    private func isPortListening(_ port: Int) -> Bool {
+    /// What one `connect()` to the port proved.
+    private enum PortGate {
+        /// Something answered the handshake: a listener is there.
+        case open
+        /// The kernel refused: nobody is listening. The only verdict that may
+        /// free the port for a new launch.
+        case closed
+        /// The question was not answered (a transient error or a timeout).
+        case inconclusive
+    }
+
+    /// Answers "is anybody listening here?" without a fork, and says so when
+    /// it could not find out.
+    private func portGate(_ port: Int) -> PortGate {
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = in_port_t(UInt16(port).bigEndian)
         addr.sin_addr.s_addr = inet_addr("127.0.0.1")
 
         let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
+        guard fd >= 0 else { return .inconclusive }
         defer { close(fd) }
 
         // A blocking connect has no timeout on Darwin, and this probe gates the
@@ -541,15 +571,18 @@ final class ServiceManager {
                 Darwin.connect(fd, generic, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        if result == 0 { return true }
-        // Anything other than "still in progress" is a real refusal.
-        guard result == -1, errno == EINPROGRESS else { return false }
+        if result == 0 { return .open }
+        // Only a refusal is a real answer. Anything other than "still in
+        // progress" is an error this probe cannot interpret.
+        guard result == -1, errno == EINPROGRESS else {
+            return errno == ECONNREFUSED ? .closed : .inconclusive
+        }
 
         var descriptor = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
         let ready = withUnsafeMutablePointer(to: &descriptor) { pointer in
             poll(pointer, 1, Self.portProbeTimeoutMilliseconds)
         }
-        guard ready > 0 else { return false }
+        guard ready > 0 else { return .inconclusive }
 
         // POLLOUT only means the handshake finished; SO_ERROR carries the
         // verdict, and it is read exactly once because connect consumes it.
@@ -558,7 +591,16 @@ final class ServiceManager {
         let checked = withUnsafeMutablePointer(to: &pendingError) { pointer in
             getsockopt(fd, SOL_SOCKET, SO_ERROR, pointer, &length)
         }
-        return checked == 0 && pendingError == 0
+        guard checked == 0 else { return .inconclusive }
+        if pendingError == ECONNREFUSED { return .closed }
+        return pendingError == 0 ? .open : .inconclusive
+    }
+
+    /// `true` only for a proven listener; an inconclusive gate reads as `false`.
+    /// Production no longer calls this (the poll gate uses `portGate`); the
+    /// identity harness extracts it as a seam.
+    private func isPortListening(_ port: Int) -> Bool {
+        portGate(port) == .open
     }
 
     private static let portProbeTimeoutMilliseconds: Int32 = 200
@@ -1300,7 +1342,9 @@ final class ServiceManager {
                             $0.isManaged = false
                         }
                         completion(false, message)
-                    case .unavailable:
+                    // A closed port and an unanswered one both mean the child
+                    // we spawned never answered: unready, never a port conflict.
+                    case .indeterminate, .unavailable:
                         self.clearManagedRecord()
                         let message = L(.serviceNotReady, ["port": "\(currentPort)"])
                         self.updateSnapshot {

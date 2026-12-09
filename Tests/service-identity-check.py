@@ -26,7 +26,8 @@ members = [extract(marker) for marker in (
     "private struct ManagedServiceRecord", "private func preflightRestart(",
     "private func updateSnapshot(", "func performWhenLifecycleIdle(",
     "private func scheduleLifecycleIdleActions(", "func checkStatus(", "private func probe(",
-    "private func applyProbe(", "private static func loadManagedRecord(",
+    "private func applyProbe(", "private enum PortGate",
+    "private static func loadManagedRecord(",
     "private func saveManagedRecord(",
     "private func clearManagedRecord(", "private func finishStop(",
     "func stopService(", "private func handleUnexpectedExit(",
@@ -152,6 +153,12 @@ final class ServiceManager {
         }
         return listening
     }
+    // The real three-way gate is covered by probe-gate-check.sh against real
+    // sockets; here its verdict is a seam the scenarios set per manager. The
+    // default still runs through `isPortListening`, because that is where the
+    // installed-version-on-next-probe seam above fires.
+    var gate: PortGate? = nil
+    func portGate(_ port: Int) -> PortGate { gate ?? (isPortListening(port) ? .open : .closed) }
     func listenerPID(on port: Int) -> Int32? { observedPID }
     func processStartDate(pid: Int32) -> Date? { observedStart }
     func findDshBinary() -> String? { "/fake/dsh" }
@@ -785,6 +792,49 @@ expect(unidentifiedCallbacks.count == 1 && unidentified.snapshot.phase == .portC
        && unidentified.snapshot.pid == nil && !unidentified.snapshot.isManaged,
        "unidentified listener after the child exited lost its port-conflict phase")
 print("PASS an unidentified listener that outlives the child stays a port conflict")
+
+// The port gate could not answer: that is not evidence of anything, so a
+// running managed service keeps its phase and record, and a stopped one is
+// not promoted. Two misses in a row must be enough to expose the old
+// one-miss debounce treating the gate like a refusal.
+let exitsBeforeInconclusive = ServiceNotifier.shared.exits
+let unsure = fixture()
+unsure.gate = .inconclusive
+unsure.applyProbe(unsure.probe(port: 3080), port: 3080)
+unsure.applyProbe(unsure.probe(port: 3080), port: 3080)
+expect(unsure.snapshot.isRunning && unsure.snapshot.isManaged && unsure.managedRecord != nil
+       && ServiceNotifier.shared.exits == exitsBeforeInconclusive && unsure.lastUnexpectedExit == nil
+       && unsure.authenticatedURL == auth,
+       "inconclusive gate was treated as a stopped service")
+let closed = ServiceManager()
+closed.clearManagedRecord()
+closed.gate = .inconclusive
+closed.applyProbe(closed.probe(port: 3080), port: 3080)
+expect(closed.snapshot.phase == .checking, "inconclusive gate changed a stopped service")
+print("PASS inconclusive gate leaves running and stopped services untouched")
+
+// `probe` must only call a port free on an explicit refusal. Everything else
+// carries whatever PID lsof knows, so an inconclusive tick can never look
+// like a launchable port.
+let gateCases: [(ServiceManager.PortGate, Int32?)] = [(.closed, nil), (.open, 4321), (.inconclusive, 4321)]
+for (gate, expectedPID) in gateCases {
+    let verdict = ServiceManager()
+    verdict.clearManagedRecord()
+    verdict.gate = gate
+    verdict.observedPID = expectedPID
+    ProbeTransport.body = nil
+    let probe = verdict.probe(port: 3080)
+    switch (gate, probe) {
+    case (.closed, .unavailable), (.open, .foreign):
+        break
+    case let (_, .indeterminate(pid)):
+        expect(gate == .inconclusive && pid == expectedPID,
+               "indeterminate probe lost the gate verdict or its listener PID")
+    default:
+        expect(false, "gate \(gate) produced \(probe)")
+    }
+}
+print("PASS probe maps closed to unavailable, open to the HTTP path, inconclusive to indeterminate(pid:)")
 '''
 program = (header + "enum Key: String { case " + ", ".join(keys) + " }\n"
            + "func L(_ key: Key, _ values: [String: String] = [:]) -> String { key.rawValue }\n"
