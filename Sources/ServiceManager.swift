@@ -1449,9 +1449,6 @@ final class ServiceManager {
                         // An unidentified listener is only ours while the child
                         // we spawned is still alive; once it has exited, someone
                         // else owns the port.
-                        // An unidentified listener is only ours while the child
-                        // we spawned is still alive; once it has exited, someone
-                        // else owns the port.
                         guard pid == process.processIdentifier || (pid == nil && process.isRunning) else {
                             self.clearManagedRecord()
                             let message = L(.portServedByOther, ["port": "\(currentPort)"])
