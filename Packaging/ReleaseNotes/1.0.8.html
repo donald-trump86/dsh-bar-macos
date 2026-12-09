@@ -1,0 +1,6 @@
+<h3>What's changed</h3>
+<ul>
+<li>The dsh 0.2.3 login page is recognised as DeepSeek Harness, so DSH Bar no longer reports a port conflict on a port that is serving your own dsh service (issue #3).</li>
+<li>When a service started by DSH Bar does not answer on its port, DSH Bar reports that the service did not become ready instead of "port is used by PID".</li>
+<li>A running service is reported as stopped only after its port has failed to answer for six seconds and its process has really exited.</li>
+</ul>
