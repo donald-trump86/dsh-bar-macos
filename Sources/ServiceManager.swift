@@ -72,7 +72,7 @@ final class ServiceManager {
     private var wakeObserver: NSObjectProtocol?
     private var checkInFlight = false
     private var pendingCheckCompletions: [(Bool) -> Void] = []
-    private var consecutiveProbeMisses = 0
+    private var probeMissSince: Date?
     private let session: URLSession
     private var launchedProcess: Process?
     private var launchedLogWriter: LogWriterProcess?
@@ -468,7 +468,7 @@ final class ServiceManager {
     private func applyProbe(_ result: ProbeResult, port: Int) {
         switch result {
         case let .harness(pid, startedAt):
-            consecutiveProbeMisses = 0
+            probeMissSince = nil
             let isManaged = matchesManagedIdentity(pid: pid, startedAt: startedAt, port: port)
             if managedRecord?.port != port {
                 authenticatedURL = nil
@@ -483,7 +483,7 @@ final class ServiceManager {
                 $0.runningDshVersion = isManaged ? managedRecord?.dshVersion : nil
             }
         case let .foreign(pid):
-            consecutiveProbeMisses = 0
+            probeMissSince = nil
             if managedRecord?.port == port {
                 _ = matchesManagedIdentity(pid: pid, startedAt: pid.flatMap(processStartDate), port: port)
             }
@@ -499,17 +499,30 @@ final class ServiceManager {
                     ?? L(.portAlreadyInUse, ["port": "\(port)"])
                 $0.isManaged = false
             }
-        case .indeterminate:
-            // Not evidence of anything: a service that is running stays
-            // running and a stopped one stays stopped. (The grace period that
-            // turns a long run of these into a verdict is not in yet.)
-            return
-        case .unavailable:
-            if snapshot.isRunning, consecutiveProbeMisses < 1 {
-                consecutiveProbeMisses += 1
+        case .indeterminate, .unavailable:
+            // Neither result proves the port is free, and a refusal can even
+            // arrive while the service is alive under load. A running service
+            // is therefore held for a grace period measured in time (not ticks,
+            // so a poll-rate change cannot shorten it) and, when we started it,
+            // confirmed against the process itself before it is declared gone.
+            if snapshot.isRunning {
+                let missedAt = probeMissSince ?? Date()
+                probeMissSince = missedAt
+                guard Date().timeIntervalSince(missedAt) >= Self.probeMissGracePeriod else { return }
+                if managedRecord?.port == port, managedProcessIsAlive() {
+                    // Alive but unreachable: a degraded state, not a crash. Keep the
+                    // record and restart the clock, so the next check is a full
+                    // grace period away.
+                    probeMissSince = Date()
+                    return
+                }
+            } else if case .indeterminate = result {
+                // Nothing is claimed to be running, so there is no service to
+                // lose: an unanswered question still changes nothing here.
+                probeMissSince = nil
                 return
             }
-            consecutiveProbeMisses = 0
+            probeMissSince = nil
             authenticatedURL = nil
             // Decide *before* the identity is dropped whether this disappearance
             // was ours to expect. Only an unrequested loss of a service we
@@ -532,6 +545,20 @@ final class ServiceManager {
                 handleUnexpectedExit(pid: lostPID, port: port)
             }
         }
+    }
+
+    /// Positive evidence that the *recorded* managed process is still the one
+    /// we launched: the PID resolves, and either our own `Process` object for
+    /// it reports it running or its start time still matches the record.
+    private func managedProcessIsAlive() -> Bool {
+        guard let record = managedRecord, kill(record.pid, 0) == 0 else { return false }
+        if let launchedProcess, launchedProcess.processIdentifier == record.pid {
+            return launchedProcess.isRunning
+        }
+        // A record restored from disk has no `Process` object, so identity
+        // rests on the start time: a PID another process has reused fails it.
+        guard let startedAt = processStartDate(pid: record.pid) else { return false }
+        return abs(startedAt.timeIntervalSince(record.startedAt)) < 5
     }
 
     /// What one `connect()` to the port proved.
@@ -604,6 +631,10 @@ final class ServiceManager {
     }
 
     private static let portProbeTimeoutMilliseconds: Int32 = 200
+
+    /// How long a running service's port must stay unavailable or inconclusive
+    /// before the poll is allowed to act on it (three missed 2-second ticks).
+    private static let probeMissGracePeriod: TimeInterval = 6.0
 
     private func listenerPID(on port: Int) -> Int32? {
         let process = Process()

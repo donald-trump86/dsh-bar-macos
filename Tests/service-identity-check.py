@@ -26,7 +26,7 @@ members = [extract(marker) for marker in (
     "private struct ManagedServiceRecord", "private func preflightRestart(",
     "private func updateSnapshot(", "func performWhenLifecycleIdle(",
     "private func scheduleLifecycleIdleActions(", "func checkStatus(", "private func probe(",
-    "private func applyProbe(", "private enum PortGate",
+    "private func applyProbe(", "private enum PortGate", "private func managedProcessIsAlive(",
     "private static func loadManagedRecord(",
     "private func saveManagedRecord(",
     "private func clearManagedRecord(", "private func finishStop(",
@@ -43,7 +43,7 @@ members = [extract(marker) for marker in (
 if "    private func matchesManagedIdentity(" in SOURCE:
     members.append(extract("private func matchesManagedIdentity("))
 constants = "\n".join(re.findall(
-    r"^    (?:private static let harnessMarkers|static let autoRestart(?:MaxAttempts|Window|Backoff)|private var lifecycleIdle(?:Actions|DrainScheduled)).*$",
+    r"^    (?:private static let harnessMarkers|private static let probeMissGracePeriod|static let autoRestart(?:MaxAttempts|Window|Backoff)|private var lifecycleIdle(?:Actions|DrainScheduled)).*$",
     SOURCE, re.M))
 # The harness exposes members to assertions; function bodies are unchanged.
 members = "\n".join(members).replace("private ", "")
@@ -74,6 +74,9 @@ final class ServiceNotifier {
     func notifyGaveUp() {}
     func notifyAutoRestarted(attempt: Int) { recoveries += 1 }
 }
+// Stands in for the host: production `kill(pid, 0)` only ever asks this set.
+enum ProbeLiveness { static var pids: Set<Int32> = [] }
+func kill(_ pid: pid_t, _ sig: Int32) -> Int32 { ProbeLiveness.pids.contains(pid) ? 0 : -1 }
 '''
 transport = r'''
 final class ProbeTransport: URLProtocol {
@@ -108,7 +111,7 @@ final class ServiceManager {
     var statusObservers: [UUID: (ServiceSnapshot) -> Void] = [:]
     var checkInFlight = false
     var pendingCheckCompletions: [(Bool) -> Void] = []
-    var consecutiveProbeMisses = 0
+    var probeMissSince: Date?
     var authenticatedURL: URL?
     var managedRecord: ManagedServiceRecord?
     var intentionalStopInFlight = false
@@ -336,10 +339,13 @@ for phase: ServicePhase in [.checking, .starting, .stopping, .restarting, .portC
     expect(!inactive.needsVersionRestart, "non-running phase demanded a version restart")
 }
 manager.listening = false
-poll(manager, expectedHealthy: false) // Existing one-miss debounce.
-expect(manager.snapshot.isRunning && manager.managedRecord != nil, "debounce disappeared")
+poll(manager, expectedHealthy: false) // The first miss only opens the grace period.
+expect(manager.snapshot.isRunning && manager.managedRecord != nil, "grace period did not hold")
 expect(manager.snapshot.runningDshVersion == versionA && manager.snapshot.needsVersionRestart,
-       "first-miss debounce discarded the known running version or pending restart")
+       "first miss discarded the known running version or pending restart")
+// The managed process is gone (`ProbeLiveness.pids` is empty), so a miss that
+// has already outlasted the grace period is confirmed against the process.
+manager.probeMissSince = Date().addingTimeInterval(-7)
 poll(manager, expectedHealthy: false)
 expect(manager.snapshot.phase == .stopped && manager.managedRecord == nil,
        "actual exit did not release owned record")
@@ -365,7 +371,11 @@ for healthy in [false, true] {
         cleared(changed)
         changed.listening = false
         poll(changed, expectedHealthy: false)
-        if changed.snapshot.isRunning { poll(changed, expectedHealthy: false) }
+        if changed.snapshot.isRunning {
+            changed.probeMissSince = Date().addingTimeInterval(-7)
+            poll(changed, expectedHealthy: false)
+        }
+        expect(changed.snapshot.phase == .stopped, "released port did not report a stopped service")
         expect(changed.lastUnexpectedExit == nil && changed.launchCount == 0,
                "different/reused process was auto-recovered as ours")
     }
@@ -404,6 +414,7 @@ for missingPID in [false, true] {
     poll(uncertainExit, expectedHealthy: false)
     retained(uncertainExit)
     uncertainExit.listening = false
+    uncertainExit.probeMissSince = Date().addingTimeInterval(-7)
     poll(uncertainExit, expectedHealthy: false)
     expect(uncertainExit.lastUnexpectedExitPID == ownedPID && uncertainExit.autoRestartWorkItem != nil,
            "inconclusive probe erased identity needed for later exit/recovery")
@@ -835,6 +846,83 @@ for (gate, expectedPID) in gateCases {
     }
 }
 print("PASS probe maps closed to unavailable, open to the HTTP path, inconclusive to indeterminate(pid:)")
+
+// An unavailable or indeterminate port is not a verdict on its own. A managed
+// service is declared stopped only after the misses have lasted longer than the
+// grace period AND the recorded process is no longer alive.
+func missPast(_ manager: ServiceManager, _ result: ServiceManager.ProbeResult) {
+    manager.applyProbe(result, port: 3080)
+    manager.probeMissSince = Date().addingTimeInterval(-7)
+    manager.applyProbe(result, port: 3080)
+}
+
+let exitsBefore = ServiceNotifier.shared.exits
+let held = fixture()
+ProbeLiveness.pids = [ownedPID]
+for _ in 0..<5 { missPast(held, .indeterminate(pid: ownedPID)) }
+for _ in 0..<5 { missPast(held, .unavailable) }
+expect(held.snapshot.isRunning && held.snapshot.isManaged && held.managedRecord != nil
+       && ServiceNotifier.shared.exits == exitsBefore && held.autoRestartWorkItem == nil,
+       "alive managed process was declared stopped while its port was inconclusive")
+ProbeTransport.body = "dsh web"
+poll(held, expectedHealthy: true)
+expect(held.probeMissSince == nil, "healthy probe did not clear the miss timer")
+print("PASS alive managed process survives any run of inconclusive probes")
+
+let reused = fixture()
+ProbeLiveness.pids = [ownedPID]
+reused.observedStart = ownedStart.addingTimeInterval(60)   // same PID, a different process
+missPast(reused, .unavailable)
+expect(reused.snapshot.phase == .stopped && reused.lastUnexpectedExitPID == ownedPID,
+       "reused PID kept a dead managed service marked running")
+reused.cancelPendingAutoRestart()
+
+let gone = fixture()
+ProbeLiveness.pids = []
+let exitsAtStart = ServiceNotifier.shared.exits
+gone.applyProbe(.unavailable, port: 3080)
+expect(gone.snapshot.isRunning, "first miss declared the service stopped")
+gone.probeMissSince = Date().addingTimeInterval(-5.5)
+gone.applyProbe(.unavailable, port: 3080)
+expect(gone.snapshot.isRunning, "service declared stopped before the grace period")
+gone.probeMissSince = Date().addingTimeInterval(-6.5)
+gone.applyProbe(.unavailable, port: 3080)
+expect(gone.snapshot.phase == .stopped && gone.managedRecord == nil
+       && gone.lastUnexpectedExitPID == ownedPID && ServiceNotifier.shared.exits == exitsAtStart + 1
+       && gone.autoRestartWorkItem != nil, "real exit was not reported once with recovery")
+gone.cancelPendingAutoRestart()
+print("PASS real exit is reported once after the grace period and starts recovery")
+
+// The liveness cross-check belongs to the port we manage. The process may
+// still be alive while the port being probed is another one, and that miss
+// must be answered from the grace period alone.
+let otherPort = fixture()
+ProbeLiveness.pids = [ownedPID]
+otherPort.applyProbe(.unavailable, port: 3080)
+otherPort.probeMissSince = Date().addingTimeInterval(-7)
+otherPort.applyProbe(.unavailable, port: 3081)
+expect(otherPort.snapshot.phase == .stopped && otherPort.lastUnexpectedExitPID == nil
+       && otherPort.autoRestartWorkItem == nil && otherPort.managedRecord?.pid == ownedPID,
+       "a miss on an unmanaged port was excused by the managed process, or blamed on it")
+otherPort.cancelPendingAutoRestart()
+ProbeLiveness.pids = []
+print("PASS liveness only excuses a miss on the managed port")
+
+// Our own child has exited but still holds its PID (not yet reaped): `kill`
+// succeeds and the start time would still match, yet the `Process` we launched
+// says it is gone. That must count as dead.
+let exited = fixture()
+exited.launchedProcess = Process() // Never run: PID 0 stands in for the launched child.
+let exitedPID = exited.launchedProcess!.processIdentifier
+exited.saveManagedRecord(.init(pid: exitedPID, port: 3080, startedAt: ownedStart, executablePath: "/fake/dsh"))
+exited.snapshot.pid = exitedPID
+ProbeLiveness.pids = [exitedPID]
+missPast(exited, .unavailable)
+expect(exited.snapshot.phase == .stopped && exited.lastUnexpectedExitPID == exitedPID,
+       "an exited child that still holds its PID was kept marked running")
+exited.cancelPendingAutoRestart()
+ProbeLiveness.pids = []
+print("PASS an exited child is not kept alive by its PID or start time alone")
 '''
 program = (header + "enum Key: String { case " + ", ".join(keys) + " }\n"
            + "func L(_ key: Key, _ values: [String: String] = [:]) -> String { key.rawValue }\n"
