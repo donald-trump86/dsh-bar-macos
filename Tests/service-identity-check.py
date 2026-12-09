@@ -101,6 +101,13 @@ final class ProbeTransport: URLProtocol {
     }
     override func stopLoading() {}
 }
+// A stand-in whose only differences are `isRunning` and an identity of its own:
+// NSTask raises unless a subclass restates `processIdentifier`. It reports
+// PID 0 like the plain stand-in and never signals anything.
+final class RunningStandInProcess: Process, @unchecked Sendable {
+    override var isRunning: Bool { true }
+    override var processIdentifier: Int32 { 0 }
+}
 final class LogWriterProcess {
     var authenticatedURL: URL? = nil
 }
@@ -136,6 +143,7 @@ final class ServiceManager {
     var launchAnswersAsHarness = true
     var launchListenerPID: Int32? = nil   // nil: the stand-in child itself answers
     var launchListenerUnidentified = false
+    var launchChildRunning = false
     var detectedDshVersion: String? = "test"
     var installedVersionAfterLaunch: String?
     var installedVersionOnNextProbe: String?
@@ -185,7 +193,10 @@ final class ServiceManager {
     func launchProcess(path: String, port: Int) throws -> (Process, LogWriterProcess) {
         launchCount += 1
         guard inertLaunchSucceeds else { throw NSError(domain: "IsolatedTestLaunch", code: 1) }
-        let process = Process() // Never run: PID 0 stands in for the launched child.
+        // Never run, so it signals nothing: a plain Process reads as exited, and
+        // PID 0 stands in for the launched child. Only the kept-child case needs
+        // it to read as alive.
+        let process: Process = launchChildRunning ? RunningStandInProcess() : Process()
         observedPID = launchListenerUnidentified ? nil : (launchListenerPID ?? process.processIdentifier)
         listening = true
         if launchAnswersAsHarness { ProbeTransport.body = "dsh web" }
@@ -813,6 +824,35 @@ expect(unidentifiedCallbacks.count == 1 && unidentified.snapshot.phase == .portC
        && unidentified.snapshot.pid == nil && !unidentified.snapshot.isManaged,
        "unidentified listener after the child exited lost its port-conflict phase")
 print("PASS an unidentified listener that outlives the child stays a port conflict")
+
+// lsof gave no listener PID, yet the harness answered and the child we
+// spawned is still alive: it is our healthy Web, so it must be kept.
+let unknownListener = ServiceManager()
+unknownListener.clearManagedRecord()
+unknownListener.listening = false
+unknownListener.inertLaunchSucceeds = true
+unknownListener.launchListenerUnidentified = true
+unknownListener.launchChildRunning = true
+unknownListener.detectedDshVersion = versionA
+unknownListener.snapshot.dshPath = "/fake/dsh"
+unknownListener.snapshot.dshVersion = versionA
+ProbeTransport.body = "dsh web"
+let cleanupsBeforeUnknownListener = ServiceManager.failedLaunchCleanups
+var unknownListenerCallbacks: [Bool] = []
+unknownListener.startService { success, message in
+    unknownListenerCallbacks.append(success)
+    expect(success && message == nil,
+           "a harness answer with no listener PID was not kept as a success: \(message ?? "nil")")
+}
+pump(until: { !unknownListenerCallbacks.isEmpty }, seconds: 20)
+expect(ServiceManager.failedLaunchCleanups == cleanupsBeforeUnknownListener,
+       "a healthy child was terminated because lsof reported no listener PID")
+expect(unknownListenerCallbacks.count == 1 && unknownListener.snapshot.phase == .running
+       && unknownListener.snapshot.isManaged && unknownListener.snapshot.pid == unknownListener.launchedProcess?.processIdentifier
+       && unknownListener.managedRecord?.pid == unknownListener.launchedProcess?.processIdentifier
+       && ServiceManager.loadManagedRecord()?.pid == unknownListener.launchedProcess?.processIdentifier,
+       "kept child with an unknown listener lost its running phase, management or record PID")
+print("PASS a harness answer with an unknown listener PID keeps the running child as managed")
 
 // The port gate could not answer: that is not evidence of anything, so a
 // running managed service keeps its phase and record, and a stopped one is
