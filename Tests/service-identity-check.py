@@ -77,11 +77,12 @@ final class ServiceNotifier {
 transport = r'''
 final class ProbeTransport: URLProtocol {
     static var body: String? = nil
+    static var status: Int = 200
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         if let body = Self.body {
-            let response = HTTPURLResponse(url: request.url!, statusCode: 200,
+            let response = HTTPURLResponse(url: request.url!, statusCode: Self.status,
                                            httpVersion: "HTTP/1.1", headerFields: nil)!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: Data(body.utf8))
@@ -124,6 +125,7 @@ final class ServiceManager {
     var launchCount = 0
     var detectionCount = 0
     var inertLaunchSucceeds = false
+    var launchAnswersAsHarness = true
     var detectedDshVersion: String? = "test"
     var installedVersionAfterLaunch: String?
     var installedVersionOnNextProbe: String?
@@ -164,7 +166,7 @@ final class ServiceManager {
         let process = Process() // Never run: PID 0 stands in for the launched child.
         observedPID = process.processIdentifier
         listening = true
-        ProbeTransport.body = "dsh web"
+        if launchAnswersAsHarness { ProbeTransport.body = "dsh web" }
         if let installedVersionAfterLaunch {
             detectedDshVersion = installedVersionAfterLaunch
             // A newer disk inspection publishes while the captured-A launch waits.
@@ -177,8 +179,11 @@ final class ServiceManager {
         }
         return (process, LogWriterProcess())
     }
+    static var failedLaunchCleanups = 0
     static func terminateFailedLaunch(_ process: Process) {
-        expect(false, "test unexpectedly reached real launch cleanup")
+        // The stand-in child is never run, so cleanup must never signal anything.
+        expect(!process.isRunning, "test cleanup was asked to terminate a running process")
+        failedLaunchCleanups += 1
     }
 '''
 checks = r'''
@@ -688,6 +693,48 @@ launching.finishStop(result: .stopped, probe: .unavailable, port: 3080) { succes
 }
 cleared(launching)
 print("PASS actual Start persists pre-spawn version without rolling back a newer installed path/version")
+
+for status in [200, 401] {
+    ProbeTransport.status = status
+    ProbeTransport.body = "<html><head><title>Connect to this Host</title></head><body><dsh-device-pairing client-id=\"x\"></dsh-device-pairing></body></html>"
+    let loginPage = ServiceManager()
+    loginPage.clearManagedRecord()
+    poll(loginPage, expectedHealthy: true)
+    expect(loginPage.snapshot.isRunning && !loginPage.snapshot.isManaged,
+           "dsh 0.2.3 login page (status \(status)) was not recognised as DeepSeek Harness")
+}
+ProbeTransport.status = 200
+ProbeTransport.body = "<html><head><title>Welcome to nginx!</title></head></html>"
+let nginx = ServiceManager()
+nginx.clearManagedRecord()
+poll(nginx, expectedHealthy: false)
+expect(nginx.snapshot.phase == .portConflict, "unrelated HTML page was mistaken for DeepSeek Harness")
+print("PASS dsh 0.2.3 login page is harness; unrelated HTML stays foreign")
+
+expect(ServiceManager.failedLaunchCleanups == 0,
+       "a check before the unready own child unexpectedly reached launch cleanup")
+let unready = ServiceManager()
+unready.clearManagedRecord()
+unready.listening = false
+unready.inertLaunchSucceeds = true
+unready.launchAnswersAsHarness = false
+unready.detectedDshVersion = versionA
+unready.snapshot.dshPath = "/fake/dsh"
+unready.snapshot.dshVersion = versionA
+ProbeTransport.body = "<title>nginx</title>"   // our child listens but never answers as harness
+var unreadyCallbacks: [Bool] = []
+unready.startService { success, message in
+    unreadyCallbacks.append(success)
+    expect(!success && message == "serviceNotReady",
+           "own child was blamed as a port conflict: \(message ?? "nil")")
+}
+pump(until: { !unreadyCallbacks.isEmpty }, seconds: 20)
+expect(unreadyCallbacks.count == 1 && unready.snapshot.phase == .error
+       && unready.managedRecord == nil && ServiceManager.loadManagedRecord() == nil,
+       "unready own child left a conflicting phase or a managed record")
+expect(ServiceManager.failedLaunchCleanups == 1, "unready own child was not torn down exactly once")
+ProbeTransport.body = "dsh web"
+print("PASS unready own child reports serviceNotReady, not a port conflict")
 '''
 program = (header + "enum Key: String { case " + ", ".join(keys) + " }\n"
            + "func L(_ key: Key, _ values: [String: String] = [:]) -> String { key.rawValue }\n"

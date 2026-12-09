@@ -361,7 +361,10 @@ final class ServiceManager {
 
     // MARK: - Status Monitoring
 
-    private static let harnessMarkers = ["dsh web", "__dsh_boot__", "deepseek harness"]
+    // dsh >= 0.2.3 serves a login page at "/" that carries none of the first
+    // three markers; its <title> and custom element identify it instead.
+    // `probe` lowercases the body before matching, so keep these lowercase.
+    private static let harnessMarkers = ["dsh web", "__dsh_boot__", "deepseek harness", "connect to this host", "<dsh-device-pairing"]
 
     func checkStatus(completion: ((Bool) -> Void)? = nil) {
         if let completion {
@@ -1271,8 +1274,21 @@ final class ServiceManager {
                         completion(true, nil)
                     case let .foreign(pid):
                         self.clearManagedRecord()
-                        let message = pid.map { L(.portUsedByPID, ["port": "\(currentPort)", "pid": "\($0)"]) }
-                            ?? L(.portAlreadyInUse, ["port": "\(currentPort)"])
+                        // The child we just spawned owns the listener but never
+                        // answered as the harness: it is unready, not a squatter.
+                        guard let pid, pid != process.processIdentifier else {
+                            let message = L(.serviceNotReady, ["port": "\(currentPort)"])
+                            self.updateSnapshot {
+                                $0.phase = .error
+                                $0.pid = nil
+                                $0.startedAt = nil
+                                $0.message = message
+                                $0.isManaged = false
+                            }
+                            completion(false, message)
+                            return
+                        }
+                        let message = L(.portUsedByPID, ["port": "\(currentPort)", "pid": "\(pid)"])
                         self.updateSnapshot {
                             $0.phase = .portConflict
                             $0.pid = pid
