@@ -89,6 +89,7 @@ final class ServiceManager {
     /// Set while a stop/restart this app initiated is in flight, so the listener
     /// going away is not mistaken for a crash.
     private var intentionalStopInFlight = false
+
     /// When the last *managed* run ended without us asking. Surfaced in the UI.
     private(set) var lastUnexpectedExit: Date?
     private(set) var lastUnexpectedExitPID: Int32?
@@ -137,7 +138,12 @@ final class ServiceManager {
     /// the restart must be refused, or `nil` when it is safe to proceed.
     private func preflightRestart(currentPort: Int, targetPort: Int) -> String? {
         if targetPort != currentPort {
-            guard case .unavailable = probe(port: targetPort) else {
+            switch probe(port: targetPort) {
+            case .unavailable:
+                break
+            case .indeterminate:
+                return L(.portCouldNotConfirmFree, ["port": "\(targetPort)"])
+            default:
                 return L(.portBusyLeftRunning, ["port": "\(targetPort)", "current": "\(currentPort)"])
             }
         }
@@ -518,7 +524,9 @@ final class ServiceManager {
                 }
             } else if case .indeterminate = result {
                 // Nothing is claimed to be running, so there is no service to
-                // lose: an unanswered question still changes nothing here.
+                // lose: an unanswered question still changes nothing here. A
+                // Start or Restart that meets an unanswered gate ends its own
+                // busy phase (`refuseLaunchOnUnansweredGate`).
                 probeMissSince = nil
                 return
             }
@@ -633,7 +641,8 @@ final class ServiceManager {
     private static let portProbeTimeoutMilliseconds: Int32 = 200
 
     /// How long a running service's port must stay unavailable or inconclusive
-    /// before the poll is allowed to act on it (three missed 2-second ticks).
+    /// before the poll is allowed to act on it (a six-second budget, i.e. three
+    /// missed 2-second ticks at the shortest poll interval).
     private static let probeMissGracePeriod: TimeInterval = 6.0
 
     private func listenerPID(on port: Int) -> Int32? {
@@ -795,11 +804,12 @@ final class ServiceManager {
             ServiceNotifier.shared.requestAuthorizationIfNeeded()
             acknowledgeUnexpectedExit()
         }
+        let previousPhase = snapshot.phase
         updateSnapshot {
             $0.phase = .starting
             $0.message = nil
         }
-        launchAndWait(completion: completion)
+        launchAndWait(previousPhase: previousPhase, completion: completion)
     }
 
     /// Describes a crash that is still unacknowledged, so the UI can show it
@@ -857,6 +867,29 @@ final class ServiceManager {
         }
     }
 
+    /// Ends a refused restart whose port gate could not answer. The service
+    /// state and its persisted record are left alone: the pre-restart snapshot
+    /// and authenticated URL are restored (keeping newer installed facts), only
+    /// the message explains the refusal, and the busy phase ends so the app
+    /// stays usable. Used only where nothing was stopped, so the previous
+    /// "running" state is still the truth.
+    private func refuseRestartOnUnansweredGate(previousSnapshot: ServiceSnapshot, port: Int,
+                                               authenticatedURL previousAuthenticatedURL: URL?,
+                                               completion: (Bool, String?) -> Void) {
+        updateSnapshot {
+            let installedPath = $0.dshPath
+            let installedVersion = $0.dshVersion
+            $0 = previousSnapshot
+            $0.dshPath = installedPath
+            $0.dshVersion = installedVersion
+            $0.message = L(.portCouldNotConfirmFree, ["port": "\(port)"])
+        }
+        if managedRecord?.port == port {
+            self.authenticatedURL = previousAuthenticatedURL
+        }
+        completion(false, snapshot.message)
+    }
+
     func restartService(completion: @escaping (Bool, String?) -> Void) {
         guard !snapshot.phase.isBusy else {
             completion(false, L(.opInProgress))
@@ -907,6 +940,11 @@ final class ServiceManager {
                 let failedProbe = self.probe(port: currentPort)
                 DispatchQueue.main.async {
                     let message = reason.isEmpty ? L(.failedToStopExisting) : reason
+                    if case .indeterminate = failedProbe {
+                        self.refuseRestartOnUnansweredGate(previousSnapshot: previousSnapshot, port: currentPort,
+                                                           authenticatedURL: previousAuthenticatedURL, completion: finish)
+                        return
+                    }
                     self.applyProbe(failedProbe, port: currentPort)
                     if self.managedRecord?.port == currentPort {
                         self.authenticatedURL = previousAuthenticatedURL
@@ -919,6 +957,11 @@ final class ServiceManager {
             if case .foreign = stopResult {
                 let foreignProbe = self.probe(port: currentPort)
                 DispatchQueue.main.async {
+                    if case .indeterminate = foreignProbe {
+                        self.refuseRestartOnUnansweredGate(previousSnapshot: previousSnapshot, port: currentPort,
+                                                           authenticatedURL: previousAuthenticatedURL, completion: finish)
+                        return
+                    }
                     self.applyProbe(foreignProbe, port: currentPort)
                     if self.managedRecord?.port == currentPort {
                         self.authenticatedURL = previousAuthenticatedURL
@@ -933,6 +976,26 @@ final class ServiceManager {
 
             Thread.sleep(forTimeInterval: 0.6)
             let stoppedProbe = self.probe(port: currentPort)
+            if case .indeterminate = stoppedProbe {
+                // The stop script ran, but the gate cannot confirm the port is
+                // free. Relaunching would risk two services, so the restart is
+                // refused. The stop was ours and it reported success, so this
+                // is a stopped service, not one that is still running.
+                DispatchQueue.main.async {
+                    self.clearManagedRecord()
+                    self.updateSnapshot {
+                        $0.phase = .stopped
+                        $0.port = SettingsManager.shared.port
+                        $0.pid = nil
+                        $0.startedAt = nil
+                        $0.isManaged = false
+                        $0.runningDshVersion = nil
+                        $0.message = L(.restartStoppedCouldNotConfirmFree, ["port": "\(currentPort)"])
+                    }
+                    finish(false, self.snapshot.message)
+                }
+                return
+            }
             guard case .unavailable = stoppedProbe else {
                 DispatchQueue.main.async {
                     let message = L(.oldStillListening, ["port": "\(currentPort)"])
@@ -950,7 +1013,7 @@ final class ServiceManager {
 
             DispatchQueue.main.async {
                 self.clearManagedRecord()
-                self.launchAndWait(completion: finish)
+                self.launchAndWait(stoppedBeforeLaunch: true, completion: finish)
             }
         }
     }
@@ -1051,6 +1114,14 @@ final class ServiceManager {
         let targetPort = port
         let previousSnapshot = snapshot
         authenticatedURL = nil
+        // Same guard as a managed restart: nothing in this restart applies an
+        // "unavailable" probe today, but the stop below is our own doing and
+        // must never be reported as an unexpected exit.
+        beginIntentionalStop()
+        let completion: (Bool, String?) -> Void = { [weak self] success, message in
+            self?.endIntentionalStop()
+            completion(success, message)
+        }
         updateSnapshot {
             $0.phase = .restarting
             $0.message = nil
@@ -1090,7 +1161,27 @@ final class ServiceManager {
             }
 
             Thread.sleep(forTimeInterval: 0.6)
-            guard case .unavailable = self.probe(port: currentPort) else {
+            let stoppedProbe = self.probe(port: currentPort)
+            if case .indeterminate = stoppedProbe {
+                // The external service was stopped, but the gate cannot confirm
+                // the port is free. Do not relaunch onto a possibly occupied
+                // port, and do not claim the old service is "still listening".
+                DispatchQueue.main.async {
+                    self.clearManagedRecord()
+                    self.updateSnapshot {
+                        $0.phase = .stopped
+                        $0.port = SettingsManager.shared.port
+                        $0.isManaged = false
+                        $0.pid = nil
+                        $0.startedAt = nil
+                        $0.runningDshVersion = nil
+                        $0.message = L(.restartStoppedCouldNotConfirmFree, ["port": "\(currentPort)"])
+                    }
+                    completion(false, self.snapshot.message)
+                }
+                return
+            }
+            guard case .unavailable = stoppedProbe else {
                 DispatchQueue.main.async {
                     let message = L(.externalStillListening, ["port": "\(currentPort)"])
                     self.updateSnapshot {
@@ -1104,7 +1195,11 @@ final class ServiceManager {
             }
 
             DispatchQueue.main.async {
-                self.launchAndWait(completion: completion)
+                // The external service is gone. Keep no record that a later
+                // poll could mistake for a process we launched: it would turn
+                // the next refused launch into a false "stopped unexpectedly".
+                self.clearManagedRecord()
+                self.launchAndWait(stoppedBeforeLaunch: true, completion: completion)
             }
         }
     }
@@ -1246,7 +1341,43 @@ final class ServiceManager {
         return (output?.isEmpty == false) ? output : nil
     }
 
-    private func launchAndWait(completion: @escaping (Bool, String?) -> Void) {
+    /// Ends a Start or Restart that stopped at the launch gate because that
+    /// gate could not answer. Nothing was started. The caller says whether it
+    /// had already stopped the service: then that is reported, and nothing is
+    /// left running. Otherwise the phase that the Start overwrote is put back,
+    /// because nothing was probed, stopped or started that could change it.
+    private func refuseLaunchOnUnansweredGate(stoppedBeforeLaunch: Bool, previousPhase: ServicePhase, port: Int,
+                                               completion: (Bool, String?) -> Void) {
+        if stoppedBeforeLaunch {
+            // The record and the authenticated URL were already dropped by the
+            // caller that stopped the service, before its launch gate ran.
+            updateSnapshot {
+                $0.phase = .stopped
+                $0.port = SettingsManager.shared.port
+                $0.pid = nil
+                $0.startedAt = nil
+                $0.isManaged = false
+                $0.runningDshVersion = nil
+                $0.message = L(.restartStoppedCouldNotConfirmFree, ["port": "\(port)"])
+            }
+        } else {
+            updateSnapshot {
+                $0.phase = previousPhase
+                $0.message = L(.portCouldNotConfirmFree, ["port": "\(port)"])
+            }
+        }
+        completion(false, snapshot.message)
+    }
+
+    /// `stoppedBeforeLaunch` is true when the caller stopped the service to
+    /// get here. `previousPhase` is the phase a Start overwrote, so a refused
+    /// Start can put it back instead of claiming a state that was never probed.
+    private func launchAndWait(stoppedBeforeLaunch: Bool = false, previousPhase: ServicePhase? = nil,
+                               completion: @escaping (Bool, String?) -> Void) {
+        // Captured on the main queue. The gate's refusal reads them back there,
+        // so a Start that overwrote a phase can put it back.
+        let stoppedBeforeLaunch = stoppedBeforeLaunch
+        let launchPreviousPhase = previousPhase ?? snapshot.phase
         let currentPort = port
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
@@ -1265,6 +1396,17 @@ final class ServiceManager {
             }
 
             let existingProbe = self.probe(port: currentPort)
+            if case .indeterminate = existingProbe {
+                // The launch gate cannot answer. Nothing was started, and the
+                // busy phase must end here, because the poll applies no probe
+                // while busy.
+                DispatchQueue.main.async {
+                    self.refuseLaunchOnUnansweredGate(stoppedBeforeLaunch: stoppedBeforeLaunch,
+                                                       previousPhase: launchPreviousPhase,
+                                                       port: currentPort, completion: completion)
+                }
+                return
+            }
             guard case .unavailable = existingProbe else {
                 DispatchQueue.main.async {
                     self.applyProbe(existingProbe, port: currentPort)
@@ -1389,6 +1531,9 @@ final class ServiceManager {
                     }
                 }
             } catch {
+                // A failed launch must not leave the app busy: the caller may be a
+                // restart, whose busy phase otherwise waits for a probe that the
+                // busy poll never applies.
                 DispatchQueue.main.async {
                     let message = L(.launchFailed, ["reason": error.localizedDescription])
                     self.updateSnapshot {

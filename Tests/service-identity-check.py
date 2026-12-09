@@ -42,6 +42,10 @@ members = [extract(marker) for marker in (
 # Optional only to allow a red run against the pre-fix production source.
 if "    private func matchesManagedIdentity(" in SOURCE:
     members.append(extract("private func matchesManagedIdentity("))
+if "    private func refuseRestartOnUnansweredGate(" in SOURCE:
+    members.append(extract("private func refuseRestartOnUnansweredGate("))
+if "    private func refuseLaunchOnUnansweredGate(" in SOURCE:
+    members.append(extract("private func refuseLaunchOnUnansweredGate("))
 constants = "\n".join(re.findall(
     r"^    (?:private static let harnessMarkers|private static let probeMissGracePeriod|static let autoRestart(?:MaxAttempts|Window|Backoff)|private var lifecycleIdle(?:Actions|DrainScheduled)).*$",
     SOURCE, re.M))
@@ -137,6 +141,7 @@ final class ServiceManager {
     var installedVersionOnNextProbe: String?
     var stopCount = 0
     var stopResult: StopResult = .none
+    var externalStopResult: ExternalStopOutcome = .stopped
     let session: URLSession
     init() {
         let config = URLSessionConfiguration.ephemeral
@@ -161,14 +166,19 @@ final class ServiceManager {
     // default still runs through `isPortListening`, because that is where the
     // installed-version-on-next-probe seam above fires.
     var gate: PortGate? = nil
-    func portGate(_ port: Int) -> PortGate { gate ?? (isPortListening(port) ? .open : .closed) }
+    // Gates answered in order, one per port check; `gate` is used once it is empty.
+    var gateQueue: [PortGate] = []
+    func portGate(_ port: Int) -> PortGate {
+        if !gateQueue.isEmpty { return gateQueue.removeFirst() }
+        return gate ?? (isPortListening(port) ? .open : .closed)
+    }
     func listenerPID(on port: Int) -> Int32? { observedPID }
     func processStartDate(pid: Int32) -> Date? { observedStart }
     func findDshBinary() -> String? { "/fake/dsh" }
     func runStopScript(port: Int) -> StopResult { stopCount += 1; return stopResult }
     func runExternalStopScript(port: Int, pid: Int32) -> ExternalStopOutcome {
         stopCount += 1
-        return .refused("unexpected external stop")
+        return externalStopResult
     }
     func readDshVersion(at path: String) -> String? { detectedDshVersion }
     func detectDshInstallation() { detectionCount += 1 } // No host inspection in this fixture.
@@ -923,6 +933,270 @@ expect(exited.snapshot.phase == .stopped && exited.lastUnexpectedExitPID == exit
 exited.cancelPendingAutoRestart()
 ProbeLiveness.pids = []
 print("PASS an exited child is not kept alive by its PID or start time alone")
+
+// A Start or Restart that waits on a port gate which cannot answer must not
+// leave the app in a busy phase: the poll applies no probe while busy, so
+// Start/Stop/Restart would all refuse with opInProgress and the idle actions
+// (quit, update relaunch) would never run. Recovery would be relaunch only.
+let gatePID: Int32 = 2468
+func refuseBusyGate(_ manager: ServiceManager, what: String, recordPID: Int32?,
+                    expected: String = "portCouldNotConfirmFree", previousPhase: ServicePhase? = nil) {
+    var done = false
+    var idleRan = false
+    manager.performWhenLifecycleIdle { idleRan = true }
+    let before = manager.snapshot
+    let authBefore = manager.authenticatedURL
+    let answer: (Bool, String?) -> Void = { success, message in
+        expect(!success && message == expected,
+               "\(what) on an inconclusive gate misreported the refusal: \(String(describing: message))")
+        done = true
+    }
+    if before.isRunning { manager.restartService(completion: answer) }
+    else { manager.startService(completion: answer) }
+    pump(until: { done })
+    expect(!manager.snapshot.phase.isBusy, "\(what) on an inconclusive gate stranded a busy phase")
+    pump(until: { idleRan })
+    expect(idleRan, "\(what) on an inconclusive gate never drained the idle actions")
+    // A refusal where nothing was stopped changes nothing but the message:
+    // phase, identity, the persisted record and the authenticated URL are as
+    // they were before. A Start from the initial "checking" phase is reported
+    // as stopped, which is the same state seen by a person. A running service
+    // goes through a restart, whose own stop succeeded before the gate
+    // refused: it is stopped, and its record and URL are gone.
+    var untouched = before
+    if let previousPhase { untouched.phase = previousPhase }
+    // Only a restart whose own stop succeeded leaves the service stopped.
+    let wasStopped = expected == "restartStoppedCouldNotConfirmFree"
+    if wasStopped {
+        untouched.phase = .stopped
+        untouched.pid = nil
+        untouched.startedAt = nil
+        untouched.isManaged = false
+        untouched.runningDshVersion = nil
+    }
+    untouched.message = manager.snapshot.message
+    expect(manager.snapshot == untouched && manager.managedRecord?.pid == (wasStopped ? nil : recordPID),
+           "\(what) on an inconclusive gate overwrote the previous state: \(manager.snapshot)")
+    // A refusal after a stop leaves nothing that a later poll could read as a
+    // process we launched, or it would report a false "stopped unexpectedly".
+    if wasStopped {
+        expect(manager.managedRecord == nil,
+               "\(what) on an inconclusive gate kept a dead record")
+        expect(manager.authenticatedURL == nil,
+               "\(what) kept the authenticated URL of a service it stopped")
+    } else {
+        expect(manager.authenticatedURL == authBefore,
+               "\(what) on an inconclusive gate lost the authenticated URL")
+    }
+    expect(manager.launchCount == 0 && manager.stopCount == (before.isRunning ? 1 : 0),
+           "\(what) on an inconclusive gate touched a process")
+}
+// 1. Start from stopped. 2. Start from "checking" or "error": the phase a
+// refused Start overwrote is put back, and nothing else changes.
+for previous in [ServicePhase.stopped, .checking, .error] {
+    let blocked = ServiceManager()
+    blocked.clearManagedRecord()   // nothing is running
+    blocked.snapshot.phase = previous
+    blocked.snapshot.message = nil
+    blocked.listening = false
+    blocked.gate = .inconclusive
+    blocked.observedPID = gatePID
+    ProbeTransport.body = nil
+    refuseBusyGate(blocked, what: "Start (from \(previous))", recordPID: nil, previousPhase: previous)
+}
+// 3. Restart when the stop failed and the follow-up probe is inconclusive.
+// 4. Restart when the stop was refused as foreign. In both the stop did not
+// happen, so the previous state is restored and only the message changes.
+for stopResult: ServiceManager.StopResult in [.failed("synthetic stop failure"), .foreign] {
+    let blocked = fixture()
+    blocked.listening = false
+    blocked.gate = .inconclusive
+    blocked.observedPID = gatePID
+    blocked.stopResult = stopResult
+    ProbeTransport.body = nil
+    refuseBusyGate(blocked, what: "Restart (\(stopResult))", recordPID: ownedPID)
+}
+// 5. Restart after the old service stopped and the gate cannot confirm the
+// port is free. The stop was ours and succeeded, so the service is stopped:
+// the record goes, nothing is launched and the message says the service was
+// not started again.
+let stoppedBlocked = fixture()
+stoppedBlocked.listening = false
+stoppedBlocked.gate = .inconclusive
+stoppedBlocked.observedPID = gatePID
+stoppedBlocked.stopResult = .none
+var stoppedAnswered = false
+var stoppedIdleRan = false
+stoppedBlocked.performWhenLifecycleIdle { stoppedIdleRan = true }
+stoppedBlocked.restartService { success, message in
+    expect(!success && message == "restartStoppedCouldNotConfirmFree",
+           "restart after a successful stop on an inconclusive gate misreported the outcome")
+    stoppedAnswered = true
+}
+pump(until: { stoppedAnswered })
+pump(until: { stoppedIdleRan })
+expect(!stoppedBlocked.snapshot.phase.isBusy && stoppedBlocked.snapshot.phase == .stopped
+       && !stoppedBlocked.snapshot.isManaged && stoppedBlocked.snapshot.pid == nil
+       && stoppedBlocked.managedRecord == nil && stoppedBlocked.authenticatedURL == nil
+       && stoppedBlocked.launchCount == 0 && stoppedBlocked.stopCount == 1 && stoppedIdleRan,
+       "restart after a successful stop on an inconclusive gate launched or kept a dead record")
+ProbeTransport.body = nil
+// 6. Restart of an external service: the external stop succeeded, but the gate
+// cannot confirm the port is free. Nothing is launched and no busy phase remains.
+let externalBlocked = fixture()
+// A record with the external PID can exist without management. It must not
+// outlive the refused restart.
+externalBlocked.saveManagedRecord(.init(pid: gatePID, port: 3080, startedAt: ownedStart,
+                                        executablePath: "/fake/dsh"))
+externalBlocked.snapshot.isManaged = false
+externalBlocked.snapshot.runningDshVersion = nil
+externalBlocked.snapshot.pid = gatePID   // the external service this restart names
+externalBlocked.listening = false
+externalBlocked.gate = .inconclusive
+externalBlocked.observedPID = gatePID
+externalBlocked.authenticatedURL = URL(string: "http://127.0.0.1:3080/?token=external-test-only")!
+var externalAnswered = false
+var externalIdleRan = false
+externalBlocked.performWhenLifecycleIdle { externalIdleRan = true }
+externalBlocked.restartUnmanagedService(pid: gatePID) { success, message in
+    expect(!success && message == "restartStoppedCouldNotConfirmFree",
+           "external restart on an inconclusive gate misreported the outcome")
+    externalAnswered = true
+}
+pump(until: { externalAnswered })
+pump(until: { externalIdleRan })
+expect(!externalBlocked.snapshot.phase.isBusy && externalBlocked.snapshot.phase == .stopped
+       && !externalBlocked.snapshot.isManaged && externalBlocked.snapshot.pid == nil
+       && externalBlocked.managedRecord == nil
+       && externalBlocked.authenticatedURL == nil
+       && externalBlocked.launchCount == 0 && externalBlocked.stopCount == 1 && externalIdleRan,
+       "external restart on an inconclusive gate stranded a busy phase or launched")
+ProbeTransport.body = nil
+// 7. Restart whose stop succeeded and whose launch gate cannot answer. The
+// launch ends the busy phase itself; the authenticated URL belongs to the
+// process that was stopped and is not restored.
+let launchBlocked = fixture()
+ServiceManager.failedLaunchCleanups = 0   // an earlier case leaves its own teardown counted
+launchBlocked.stopResult = .none
+launchBlocked.inertLaunchSucceeds = true
+launchBlocked.gateQueue = [.closed, .inconclusive]
+var launchAnswered = false
+var launchIdleRan = false
+launchBlocked.performWhenLifecycleIdle { launchIdleRan = true }
+launchBlocked.restartService { success, message in
+    expect(!success && message == "restartStoppedCouldNotConfirmFree", "restart on an inconclusive launch gate misreported the outcome")
+    launchAnswered = true
+}
+pump(until: { launchAnswered })
+pump(until: { launchIdleRan })
+expect(!launchBlocked.snapshot.phase.isBusy && launchBlocked.snapshot.phase == .stopped
+       && launchBlocked.launchCount == 0 && launchBlocked.managedRecord == nil
+       && launchBlocked.authenticatedURL == nil && launchIdleRan,
+       "restart on an inconclusive launch gate stranded a busy phase or kept the old identity")
+expect(ServiceManager.failedLaunchCleanups == 0,
+       "restart on an inconclusive launch gate spawned a process")
+ServiceManager.failedLaunchCleanups = 0
+ProbeTransport.body = nil
+// 8. The launch gate after an external stop. A record with the killed PID can
+// exist without management, and it must not survive the refusal: the next
+// conclusive poll would read it as a process we launched that exited.
+let externalLaunchBlocked = fixture()
+externalLaunchBlocked.snapshot.isManaged = false
+externalLaunchBlocked.snapshot.runningDshVersion = nil
+externalLaunchBlocked.snapshot.pid = gatePID   // the external service this restart names
+externalLaunchBlocked.saveManagedRecord(.init(pid: gatePID, port: 3080, startedAt: ownedStart,
+                                              executablePath: "/fake/dsh"))
+externalLaunchBlocked.listening = false
+externalLaunchBlocked.gateQueue = [.closed, .inconclusive]
+var externalLaunchAnswered = false
+var externalLaunchIdleRan = false
+externalLaunchBlocked.performWhenLifecycleIdle { externalLaunchIdleRan = true }
+externalLaunchBlocked.restartUnmanagedService(pid: gatePID) { success, message in
+    expect(!success && message == "restartStoppedCouldNotConfirmFree",
+           "external restart on an inconclusive launch gate misreported the outcome")
+    externalLaunchAnswered = true
+}
+pump(until: { externalLaunchAnswered })
+pump(until: { externalLaunchIdleRan })
+expect(!externalLaunchBlocked.snapshot.phase.isBusy && externalLaunchBlocked.snapshot.phase == .stopped
+       && externalLaunchBlocked.launchCount == 0 && externalLaunchBlocked.managedRecord == nil
+       && externalLaunchBlocked.authenticatedURL == nil && externalLaunchIdleRan,
+       "external restart on an inconclusive launch gate kept a dead record or stranded a busy phase")
+expect(ServiceManager.failedLaunchCleanups == 0,
+       "external restart on an inconclusive launch gate spawned a process")
+ServiceManager.failedLaunchCleanups = 0
+ProbeTransport.body = nil
+// The poll after the refusal finds nothing listening and must report a plain
+// stop, not the exit of a process DSH Bar never launched.
+externalLaunchBlocked.gateQueue = []
+externalLaunchBlocked.gate = .closed
+externalLaunchBlocked.intentionalStopInFlight = false
+externalLaunchBlocked.applyProbe(.unavailable, port: 3080)
+expect(externalLaunchBlocked.lastUnexpectedExit == nil && externalLaunchBlocked.autoRestartWorkItem == nil,
+       "a refused external restart left a record the next poll read as a crash")
+print("PASS Start and Restart on an inconclusive gate leave no busy phase and touch nothing")
+
+// An automatic recovery reaches the same launch gate. When it cannot answer,
+// the phase must leave `.starting` as well: the recovery item only runs while
+// nothing is busy, so a stranded phase would also end automatic recovery.
+let recoveryBlocked = fixture()
+ProbeLiveness.pids = []   // the managed process has really exited
+recoveryBlocked.applyProbe(.unavailable, port: 3080)
+recoveryBlocked.probeMissSince = Date().addingTimeInterval(-6.5)
+recoveryBlocked.listening = false
+recoveryBlocked.gate = .inconclusive
+ProbeTransport.body = nil
+recoveryBlocked.applyProbe(.unavailable, port: 3080)
+expect(recoveryBlocked.snapshot.phase == .stopped && recoveryBlocked.autoRestartWorkItem != nil,
+       "real exit did not reach the recovery item")
+// The first attempt waits one second (the shortest backoff), then the launch
+// gate refuses it and schedules the next attempt.
+pump(until: { recoveryBlocked.autoRestartAttempts.count >= 2 }, seconds: 8)
+expect(!recoveryBlocked.snapshot.phase.isBusy && recoveryBlocked.launchCount == 0
+       && recoveryBlocked.lastUnexpectedExitPID != nil && recoveryBlocked.autoRestartWorkItem != nil,
+       "automatic recovery stayed busy on an inconclusive gate, launched, or lost the crash recovery")
+recoveryBlocked.cancelPendingAutoRestart()
+print("PASS automatic recovery on an inconclusive gate leaves no busy phase and retries")
+
+// A restart onto a different port first proves the new port free. When that
+// check cannot answer, the restart is refused and the running service is left
+// alone; it is not reported as "already in use".
+for managed in [true, false] {
+    let moved = fixture()
+    if !managed {
+        moved.clearManagedRecord()
+        moved.authenticatedURL = nil
+        moved.snapshot.isManaged = false
+        moved.snapshot.runningDshVersion = nil
+    }
+    let stateBeforeMove = moved.snapshot
+    SettingsManager.shared.port = 3081 // The destination's check cannot answer.
+    moved.gateQueue = [.inconclusive, .closed]
+    var movedAnswered = false
+    if managed {
+        moved.restartService { success, message in
+            expect(!success && message == "portCouldNotConfirmFree",
+                   "a managed restart onto an unconfirmed port misreported the refusal: \(String(describing: message))")
+            movedAnswered = true
+        }
+    } else {
+        moved.restartUnmanagedService(pid: ownedPID) { success, message in
+            expect(!success && message == "portCouldNotConfirmFree",
+                   "an external restart onto an unconfirmed port misreported the refusal: \(String(describing: message))")
+            movedAnswered = true
+        }
+    }
+    pump(until: { movedAnswered })
+    // The refusal sets a message; every other field is as it was.
+    var refused = stateBeforeMove
+    refused.message = moved.snapshot.message
+    expect(moved.snapshot == refused && moved.snapshot.message == "portCouldNotConfirmFree"
+           && moved.stopCount == 0 && moved.launchCount == 0
+           && !moved.intentionalStopInFlight,
+           "a restart onto an unconfirmed port touched the running service")
+    SettingsManager.shared.port = 3080
+}
+print("PASS a restart onto a port that cannot be confirmed free is refused and leaves the service alone")
 '''
 program = (header + "enum Key: String { case " + ", ".join(keys) + " }\n"
            + "func L(_ key: Key, _ values: [String: String] = [:]) -> String { key.rawValue }\n"

@@ -113,7 +113,7 @@ final class Localization {
         // ServiceManager: port conditions
         case portAlreadyInUse, portServedByOther, portUsedByPID
         case portNowHeldByOther, portNowHeldByPID, portUsedByAnotherApp
-        case portHeldNotHarness, portBusyLeftRunning
+        case portHeldNotHarness, portBusyLeftRunning, portCouldNotConfirmFree, restartStoppedCouldNotConfirmFree
 
         // ServiceManager: stop outcomes
         case stillResponding, oldStillListening, externalStillListening
@@ -424,6 +424,8 @@ final class Localization {
         .portUsedByAnotherApp: "Port {port} is used by another application. Nothing was stopped.",
         .portHeldNotHarness: "Port {port} is held by a process that does not answer as DeepSeek Harness, so it was left alone.",
         .portBusyLeftRunning: "Port {port} is already in use. The service is still running on port {current}.",
+        .portCouldNotConfirmFree: "Could not confirm port {port} is free. Nothing was started or stopped.",
+        .restartStoppedCouldNotConfirmFree: "The service was stopped, but DSH Bar could not confirm that port {port} is free, so it was not started again.",
 
         // ServiceManager: stop outcomes
         .stillResponding: "The DeepSeek Harness service is still responding on port {port}.",
@@ -726,6 +728,8 @@ final class Localization {
         .portUsedByAnotherApp: "端口 {port} 被其他应用占用，未停止任何进程。",
         .portHeldNotHarness: "端口 {port} 被一个不响应 DeepSeek Harness 的进程占用，因此未做处理。",
         .portBusyLeftRunning: "端口 {port} 已被占用。服务仍在端口 {current} 上运行。",
+        .portCouldNotConfirmFree: "无法确认端口 {port} 是否空闲。未启动或停止任何服务。",
+        .restartStoppedCouldNotConfirmFree: "服务已停止，但 DSH Bar 无法确认端口 {port} 是否空闲，因此没有重新启动。",
 
         // ServiceManager: stop outcomes
         .stillResponding: "DeepSeek Harness 服务仍在端口 {port} 上响应。",

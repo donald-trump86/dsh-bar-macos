@@ -26,7 +26,7 @@ def main() -> None:
     quit_fields = "\n".join(re.findall(r"^    private var (?:pendingQuitStopsService|terminationReplyPending)[^\n]+", delegate, re.M))
     assert len(fields.splitlines()) == 2, "Missing actual idle-queue state"
     assert len(quit_fields.splitlines()) == 2, "Missing actual one-reply guard"
-    launch = extract(source, "private func launchAndWait(completion: @escaping (Bool, String?) -> Void)")
+    launch = extract(source, "private func launchAndWait(stoppedBeforeLaunch: Bool = false, previousPhase: ServicePhase? = nil,")
     assert launch.index("self.saveManagedRecord(record)") < launch.index("$0.phase = .running")
     assert "scheduleLifecycleIdleActions()" in update
     assert "SPUUpdaterDelegate" in updater and "updaterDelegate: self" in updater
