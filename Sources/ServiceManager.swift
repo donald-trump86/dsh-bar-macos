@@ -505,53 +505,91 @@ final class ServiceManager {
                     ?? L(.portAlreadyInUse, ["port": "\(port)"])
                 $0.isManaged = false
             }
-        case .indeterminate, .unavailable:
-            // Neither result proves the port is free, and a refusal can even
-            // arrive while the service is alive under load. A running service
-            // is therefore held for a grace period measured in time (not ticks,
-            // so a poll-rate change cannot shorten it) and, when we started it,
-            // confirmed against the process itself before it is declared gone.
-            if snapshot.isRunning {
-                let missedAt = probeMissSince ?? Date()
-                probeMissSince = missedAt
-                guard Date().timeIntervalSince(missedAt) >= Self.probeMissGracePeriod else { return }
-                if managedRecord?.port == port, managedProcessIsAlive() {
-                    // Alive but unreachable: a degraded state, not a crash. Keep the
-                    // record and restart the clock, so the next check is a full
-                    // grace period away.
+        case let .indeterminate(listener):
+            applyUnansweredProbe(listenerPID: listener, result: result, port: port)
+        case .unavailable:
+            applyUnansweredProbe(listenerPID: nil, result: .unavailable, port: port)
+        }
+    }
+
+    /// A port that did not answer as the service, or did not answer at all.
+    private func applyUnansweredProbe(listenerPID listener: Int32?, result: ProbeResult, port: Int) {
+        // Neither result proves the port is free, and a refusal can even
+        // arrive while the service is alive under load. A running service
+        // is therefore held for a grace period measured in time (not ticks,
+        // so a poll-rate change cannot shorten it) and declared gone only
+        // once the loss is confirmed against the process and the port.
+        // An unreachable service (`serviceUnreachable`) is in the error
+        // phase but is still held: it keeps its record and the same clock.
+        let isHeld = snapshot.isRunning || (snapshot.phase == .error && managedRecord != nil)
+        if isHeld {
+            let missedAt = probeMissSince ?? Date()
+            probeMissSince = missedAt
+            guard Date().timeIntervalSince(missedAt) >= Self.probeMissGracePeriod else { return }
+            if managedRecord?.port == port {
+                // `.unavailable` says nothing about who holds the port, so
+                // ask; an inconclusive gate already carries its answer.
+                var listener = listener
+                if listener == nil, case .unavailable = result { listener = listenerPID(on: port) }
+                // A dead process is a confirmed loss whatever the port says
+                // (an exited child can leave a stale PID behind), so it falls
+                // through to the stopped path below.
+                if managedProcessIsAlive() {
+                    if let listener, let record = managedRecord, listener != record.pid {
+                        // The port answers the door to someone else: say so,
+                        // as for any other foreign listener, without calling
+                        // it a crash of ours.
+                        clearManagedRecord()
+                        authenticatedURL = nil
+                        probeMissSince = nil
+                        updateSnapshot {
+                            $0.phase = .portConflict
+                            $0.port = port
+                            $0.pid = listener
+                            $0.message = L(.portUsedByPID, ["port": "\(port)", "pid": "\(listener)"])
+                            $0.startedAt = nil
+                            $0.isManaged = false
+                        }
+                        return
+                    }
+                    // Alive and still the owner of the port, but not
+                    // answering: a degraded state, not a crash. Keep the
+                    // record, say so, and restart the clock so the next
+                    // check is a full grace period away.
                     probeMissSince = Date()
+                    updateSnapshot { $0.phase = .error; $0.message = L(.serviceUnreachable, ["port": "\(port)"]) }
                     return
                 }
-            } else if case .indeterminate = result {
-                // Nothing is claimed to be running, so there is no service to
-                // lose: an unanswered question still changes nothing here. A
-                // Start or Restart that meets an unanswered gate ends its own
-                // busy phase (`refuseLaunchOnUnansweredGate`).
-                probeMissSince = nil
-                return
             }
+        } else if case .indeterminate = result {
+            // Nothing is claimed to be running, so there is no service to
+            // lose: an unanswered question still changes nothing here. A
+            // Start or Restart that meets an unanswered gate ends its own
+            // busy phase (`refuseLaunchOnUnansweredGate`).
             probeMissSince = nil
-            authenticatedURL = nil
-            // Decide *before* the identity is dropped whether this disappearance
-            // was ours to expect. Only an unrequested loss of a service we
-            // started counts as a crash.
-            let ownedByUs = managedRecord?.port == port
-            let wasIntentional = intentionalStopInFlight
-            let lostPID = snapshot.pid ?? managedRecord?.pid
-            if ownedByUs {
-                clearManagedRecord()
-            }
-            updateSnapshot {
-                $0.phase = .stopped
-                $0.port = SettingsManager.shared.port
-                $0.pid = nil
-                $0.startedAt = nil
-                $0.message = nil
-                $0.isManaged = false
-            }
-            if ownedByUs, !wasIntentional {
-                handleUnexpectedExit(pid: lostPID, port: port)
-            }
+            return
+        }
+        probeMissSince = nil
+        authenticatedURL = nil
+        // Decide *before* the identity is dropped whether this disappearance
+        // was ours to expect. Only an unrequested loss of a service we
+        // started counts as a crash.
+        let ownedByUs = managedRecord?.port == port
+        let wasIntentional = intentionalStopInFlight
+        let lostPID = snapshot.pid ?? managedRecord?.pid
+        if ownedByUs {
+            clearManagedRecord()
+        }
+        updateSnapshot {
+            $0.phase = .stopped
+            $0.port = SettingsManager.shared.port
+            $0.pid = nil
+            $0.startedAt = nil
+            $0.message = nil
+            $0.isManaged = false
+        }
+        if ownedByUs, !wasIntentional {
+            handleUnexpectedExit(pid: lostPID, port: port)
         }
     }
 
@@ -645,48 +683,66 @@ final class ServiceManager {
     /// missed 2-second ticks at the shortest poll interval).
     private static let probeMissGracePeriod: TimeInterval = 6.0
 
-    private func listenerPID(on port: Int) -> Int32? {
+    /// Total time `lsof` or `ps` may take before the poll gives up on it,
+    /// termination included.
+    private static let helperTimeout: TimeInterval = 3.0
+    /// How much of the deadline is left for a helper that ignores SIGTERM.
+    /// The poll's worst case stays under one poll interval plus the grace
+    /// period (2 s + 6 s), so the whole helper runs inside its deadline.
+    private static let helperKillGrace: TimeInterval = 0.5
+
+    /// Runs a short-lived command and returns its trimmed standard output.
+    /// `nil` when it fails to start, exits with a non-zero status or does not
+    /// finish within `helperTimeout`: these helpers back the status poll, and
+    /// one that blocks would hold `checkInFlight` and freeze the menu bar at
+    /// its last phase for as long as it hangs.
+    private func runHelper(executable: String, arguments: [String]) -> String? {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
-        process.arguments = ["-nP", "-tiTCP:\(port)", "-sTCP:LISTEN"]
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
 
+        let semaphore = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in semaphore.signal() }
         do {
             try process.run()
-            process.waitUntilExit()
         } catch {
             return nil
         }
 
-        let output = String(
-            data: pipe.fileHandleForReading.readDataToEndOfFile(),
-            encoding: .utf8
-        ) ?? ""
+        let deadline = DispatchTime.now() + Self.helperTimeout
+        if semaphore.wait(timeout: deadline - Self.helperKillGrace) != .success {
+            // SIGTERM first, as lsof and ps exit promptly on it; SIGKILL only
+            // for a child that ignores the polite request, and still inside
+            // the deadline so the poll's worst case does not grow.
+            if process.isRunning { process.terminate() }
+            if semaphore.wait(timeout: deadline) != .success, process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+            }
+            // The pipe is closed unread: nothing waits on a child that was
+            // just killed, so the caller is never held past the deadline.
+            try? pipe.fileHandleForWriting.close()
+        } else {
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            guard process.terminationStatus == 0 else { return nil }
+            return String(data: data, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return nil
+    }
+
+    private func listenerPID(on port: Int) -> Int32? {
+        guard let output = runHelper(executable: "/usr/sbin/lsof",
+                                     arguments: ["-nP", "-tiTCP:\(port)", "-sTCP:LISTEN"]) else { return nil }
         return output.split(whereSeparator: \.isNewline).first.flatMap { Int32($0) }
     }
 
     private func processStartDate(pid: Int32) -> Date? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/ps")
-        process.arguments = ["-p", "\(pid)", "-o", "etime="]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-
-        do {
-            try process.run()
-            process.waitUntilExit()
-        } catch {
-            return nil
-        }
-
-        let elapsed = String(
-            data: pipe.fileHandleForReading.readDataToEndOfFile(),
-            encoding: .utf8
-        )?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard let seconds = parseElapsedTime(elapsed) else { return nil }
+        guard let elapsed = runHelper(executable: "/bin/ps",
+                                      arguments: ["-p", "\(pid)", "-o", "etime="]),
+              let seconds = parseElapsedTime(elapsed) else { return nil }
         return Date().addingTimeInterval(-seconds)
     }
 
@@ -1320,25 +1376,10 @@ final class ServiceManager {
     }
 
     private static func commandLine(for pid: Int32) -> String? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/ps")
-        process.arguments = ["-p", "\(pid)", "-o", "command="]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-
-        do {
-            try process.run()
-            process.waitUntilExit()
-        } catch {
-            return nil
-        }
-
-        let output = String(
-            data: pipe.fileHandleForReading.readDataToEndOfFile(),
-            encoding: .utf8
-        )?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (output?.isEmpty == false) ? output : nil
+        guard let output = Self.shared.runHelper(executable: "/bin/ps",
+                                                 arguments: ["-p", "\(pid)", "-o", "command="]),
+              !output.isEmpty else { return nil }
+        return output
     }
 
     /// Ends a Start or Restart that stopped at the launch gate because that
@@ -1926,7 +1967,10 @@ final class ServiceManager {
     /// Quit path that also stops the service DSH Bar started.
     func stopServiceForQuit(completion: @escaping (Bool, String?) -> Void) {
         cancelPendingAutoRestart()
-        guard snapshot.isRunning, snapshot.isManaged else {
+        // Phase, not the record: an unreachable managed process
+        // (`serviceUnreachable`) is in the error phase, but is still ours to
+        // stop, and `isManaged` stays true while its record is kept.
+        guard snapshot.isManaged else {
             // Nothing of ours is running; quitting must not touch a service the
             // user started elsewhere.
             completion(true, nil)

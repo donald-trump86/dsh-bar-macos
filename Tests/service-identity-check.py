@@ -7,7 +7,9 @@ status, ownership, callback and recovery decisions are extracted verbatim.
 """
 from pathlib import Path
 import re
+import shlex
 import subprocess
+import sys
 import tempfile
 
 REPO = Path(__file__).resolve().parent.parent
@@ -27,14 +29,16 @@ members = [extract(marker) for marker in (
     "private func updateSnapshot(", "func performWhenLifecycleIdle(",
     "private func scheduleLifecycleIdleActions(", "func checkStatus(", "private func probe(",
     "private func applyProbe(", "private enum PortGate", "private func managedProcessIsAlive(",
+    "private func applyUnansweredProbe(",
     "private static func loadManagedRecord(",
     "private func saveManagedRecord(",
     "private func clearManagedRecord(", "private func finishStop(",
-    "func stopService(", "private func handleUnexpectedExit(",
+    "func stopService(", "func stopServiceForQuit(", "private func handleUnexpectedExit(",
     "private func scheduleAutoRestart(", "private func pruneAutoRestartAttempts(",
     "func cancelPendingAutoRestart(", "func acknowledgeUnexpectedExit(",
     "private func beginIntentionalStop(", "private func endIntentionalStop(",
     "func startService(", "private func beginLaunch(", "private func launchAndWait(",
+    "private func listenerPID(", "private func processStartDate(", "private func parseElapsedTime(",
     "var baseUrl:", "func openBrowser(", "func restartService(",
     "func restartUnmanagedService(", "private enum ExternalStopOutcome",
     "private func unmanagedRefusalReason(", "private func finishUnmanagedStop(",
@@ -46,12 +50,28 @@ if "    private func refuseRestartOnUnansweredGate(" in SOURCE:
     members.append(extract("private func refuseRestartOnUnansweredGate("))
 if "    private func refuseLaunchOnUnansweredGate(" in SOURCE:
     members.append(extract("private func refuseLaunchOnUnansweredGate("))
+if "    private func runHelper(" in SOURCE:
+    members.append(extract("private func runHelper("))
 constants = "\n".join(re.findall(
-    r"^    (?:private static let harnessMarkers|private static let probeMissGracePeriod|static let autoRestart(?:MaxAttempts|Window|Backoff)|private var lifecycleIdle(?:Actions|DrainScheduled)).*$",
+    r"^    (?:private static let harnessMarkers|private static let probeMissGracePeriod|private static let helper(?:Timeout|KillGrace)|static let autoRestart(?:MaxAttempts|Window|Backoff)|private var lifecycleIdle(?:Actions|DrainScheduled)).*$",
     SOURCE, re.M))
 # The harness exposes members to assertions; function bodies are unchanged.
 members = "\n".join(members).replace("private ", "")
-keys = sorted(set(re.findall(r"L\(\.(\w+)", members)))
+# The two helpers that fork `lsof` and `ps` are compiled in beside the seams
+# above under other names, so every other case still observes `observedPID` /
+# `observedStart` without a fork, and the deadline cases below can run the
+# real bodies against fixture executables.
+for seam, real in (("    func listenerPID(on port: Int) -> Int32? {", "    func forkedListenerPID(on port: Int) -> Int32? {"),
+                   ("    func processStartDate(pid: Int32) -> Date? {", "    func forkedProcessStartDate(pid: Int32) -> Date? {")):
+    assert members.count(seam) == 1, f"production declaration changed: {seam.strip()}"
+    members = members.replace(seam, real)
+# Only the executable path is swapped for a fixture-controlled one, so no
+# case ever forks the host's lsof or ps.
+for literal, seam in (('runHelper(executable: "/usr/sbin/lsof"', "runHelper(executable: Self.lsofPath"),
+                      ('runHelper(executable: "/bin/ps"', "runHelper(executable: Self.psPath")):
+    assert members.count(literal) == 1, f"production helper no longer runs {literal}"
+    members = members.replace(literal, seam)
+keys = sorted(set(re.findall(r"L\(\.(\w+)", members)) | {"serviceUnreachable"})
 header = r'''import Foundation
 import Darwin
 final class SettingsManager {
@@ -79,8 +99,19 @@ final class ServiceNotifier {
     func notifyAutoRestarted(attempt: Int) { recoveries += 1 }
 }
 // Stands in for the host: production `kill(pid, 0)` only ever asks this set.
-enum ProbeLiveness { static var pids: Set<Int32> = [] }
-func kill(_ pid: pid_t, _ sig: Int32) -> Int32 { ProbeLiveness.pids.contains(pid) ? 0 : -1 }
+// The one exception is a child the deadline cases spawned themselves and
+// named here: the code under test has to kill it, so that signal is real.
+enum ProbeLiveness {
+    static var pids: Set<Int32> = []
+    static var signalable: Set<Int32> = []
+    static var signalled: [(pid: Int32, sig: Int32)] = []
+}
+func kill(_ pid: pid_t, _ sig: Int32) -> Int32 {
+    if ProbeLiveness.pids.contains(pid) { return 0 }
+    guard ProbeLiveness.signalable.contains(pid) else { return -1 }
+    ProbeLiveness.signalled.append((pid, sig))
+    return Darwin.kill(pid, sig)
+}
 '''
 transport = r'''
 final class ProbeTransport: URLProtocol {
@@ -150,6 +181,10 @@ final class ServiceManager {
     var stopCount = 0
     var stopResult: StopResult = .none
     var externalStopResult: ExternalStopOutcome = .stopped
+    // Executables the real `lsof` / `ps` helpers run; nothing forks unless a
+    // case replaces these.
+    static var lsofPath = "/unused/lsof"
+    static var psPath = "/unused/ps"
     let session: URLSession
     init() {
         let config = URLSessionConfiguration.ephemeral
@@ -897,6 +932,72 @@ for (gate, expectedPID) in gateCases {
 }
 print("PASS probe maps closed to unavailable, open to the HTTP path, inconclusive to indeterminate(pid:)")
 
+// The real `lsof` / `ps` helpers run under a deadline: one that hangs must not
+// hold the status poll, and with it the menu bar, forever. The fixture
+// executables live beside the record; the paths above are put back afterwards.
+func fixtureCommand(_ name: String) -> String {
+    ServiceManager.dshDirectoryURL.appendingPathComponent(name).path
+}
+func waitFor(_ message: String, until condition: () -> Bool) {
+    let deadline = Date().addingTimeInterval(5)
+    while !condition(), Date() < deadline {
+        _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+    }
+    expect(condition(), message)
+}
+
+// A helper that ignores the polite terminate() must be killed, and must be
+// gone by the time the helper gives up. The child writes its PID first, so
+// the test can allow a real signal to that process and no other.
+ServiceManager.lsofPath = fixtureCommand("lsof-hang")
+let hangPIDFile = ServiceManager.dshDirectoryURL.appendingPathComponent("lsof-hang.pid")
+try? FileManager.default.removeItem(at: hangPIDFile)
+let hung = ServiceManager()
+var hungAnswer: Int32?
+var hungDone = false
+let hungStarted = Date()
+DispatchQueue.global(qos: .utility).async {
+    hungAnswer = hung.forkedListenerPID(on: 3080)
+    hungDone = true
+}
+waitFor("the hanging lsof child never started", until: { FileManager.default.fileExists(atPath: hangPIDFile.path) })
+let hungPID = Int32(try! String(contentsOf: hangPIDFile, encoding: .utf8)
+    .trimmingCharacters(in: .whitespacesAndNewlines))!
+ProbeLiveness.signalable = [hungPID]
+waitFor("a hanging lsof held the listener helper for more than 5 s", until: { hungDone })
+let hungElapsed = Date().timeIntervalSince(hungStarted)
+expect(hungAnswer == nil && hungElapsed >= 3 && hungElapsed < 5,
+       "a hanging lsof was not given up on at its 3 s deadline: \(String(describing: hungAnswer)) after \(hungElapsed)s")
+expect(ProbeLiveness.signalled.contains { $0.pid == hungPID && $0.sig == SIGKILL },
+       "a hanging lsof that ignored terminate() was not sent SIGKILL")
+// SIGKILL is sent inside the deadline; the kernel reaps the child a moment
+// later, so liveness is polled rather than sampled once.
+waitFor("the hanging lsof child outlived the helper that gave up on it",
+        until: { Darwin.kill(hungPID, 0) == -1 && errno == ESRCH })
+ProbeLiveness.signalable = []
+ServiceManager.lsofPath = "/unused/lsof"
+print("PASS a hanging lsof is terminated, then killed, and the listener helper gives up within 5 s")
+
+// A helper that answers is read as before: its first value, or its elapsed
+// time, trimmed. One that exits with an error says nothing.
+ServiceManager.lsofPath = fixtureCommand("lsof-pad")
+let padded = ServiceManager()
+expect(padded.forkedListenerPID(on: 3080) == 4321,
+       "listener helper did not return lsof output trimmed: \(String(describing: padded.forkedListenerPID(on: 3080)))")
+ServiceManager.lsofPath = fixtureCommand("lsof-fail")
+expect(padded.forkedListenerPID(on: 3080) == nil,
+       "listener helper trusted the output of an lsof that exited with an error")
+ServiceManager.psPath = fixtureCommand("ps-fail")
+expect(padded.forkedProcessStartDate(pid: ownedPID) == nil,
+       "start-time helper trusted the output of a ps that exited with an error")
+ServiceManager.psPath = fixtureCommand("ps-pad")
+let started = padded.forkedProcessStartDate(pid: ownedPID)
+expect(started.map { abs(Date().timeIntervalSince($0) - 62) < 3 } == true,
+       "start-time helper did not return ps output trimmed: \(String(describing: started))")
+ServiceManager.lsofPath = "/unused/lsof"
+ServiceManager.psPath = "/unused/ps"
+print("PASS lsof and ps helpers return trimmed output and nil after an error exit")
+
 // An unavailable or indeterminate port is not a verdict on its own. A managed
 // service is declared stopped only after the misses have lasted longer than the
 // grace period AND the recorded process is no longer alive.
@@ -911,7 +1012,9 @@ let held = fixture()
 ProbeLiveness.pids = [ownedPID]
 for _ in 0..<5 { missPast(held, .indeterminate(pid: ownedPID)) }
 for _ in 0..<5 { missPast(held, .unavailable) }
-expect(held.snapshot.isRunning && held.snapshot.isManaged && held.managedRecord != nil
+// Held as unreachable (phase `.error`), never as stopped: the record and
+// its management stay, and no exit is reported.
+expect(held.snapshot.phase == .error && held.snapshot.isManaged && held.managedRecord != nil
        && ServiceNotifier.shared.exits == exitsBefore && held.autoRestartWorkItem == nil,
        "alive managed process was declared stopped while its port was inconclusive")
 ProbeTransport.body = "dsh web"
@@ -973,6 +1076,82 @@ expect(exited.snapshot.phase == .stopped && exited.lastUnexpectedExitPID == exit
 exited.cancelPendingAutoRestart()
 ProbeLiveness.pids = []
 print("PASS an exited child is not kept alive by its PID or start time alone")
+
+// Past the grace period a miss is still not proof of a crash. The service is
+// declared stopped only when the loss is confirmed: the recorded process is
+// gone, or the port now belongs to a listener with another PID. A process
+// that is alive but not answering is reported as unreachable instead, and
+// keeps its record.
+func unreachablePast(_ manager: ServiceManager, _ result: ServiceManager.ProbeResult,
+                     alive: Bool, what: String) {
+    manager.applyProbe(result, port: 3080)
+    manager.probeMissSince = Date().addingTimeInterval(-7)
+    manager.applyProbe(result, port: 3080)
+    expect(manager.snapshot.phase == .error && manager.snapshot.isManaged
+           && manager.managedRecord?.pid == ownedPID && manager.snapshot.pid == ownedPID
+           && manager.snapshot.message == L(.serviceUnreachable, ["port": "3080"]),
+           "\(what): \(manager.snapshot.phase), record \(String(describing: manager.managedRecord?.pid)), message \(String(describing: manager.snapshot.message))")
+    expect(manager.probeMissSince.map { abs(Date().timeIntervalSince($0)) < 2 } == true,
+           "\(what) did not restart the miss clock")
+    expect(manager.autoRestartWorkItem == nil, "\(what) scheduled recovery for a live process")
+}
+
+let silent = fixture()
+ProbeLiveness.pids = [ownedPID]
+let exitsBeforeSilent = ServiceNotifier.shared.exits
+unreachablePast(silent, .unavailable, alive: true, what: "an unavailable port with the process alive")
+expect(ServiceNotifier.shared.exits == exitsBeforeSilent, "an unreachable service was reported as a crash")
+print("PASS an unavailable port past the grace period keeps an alive managed service as unreachable")
+
+let vanished = fixture()
+ProbeLiveness.pids = []
+let exitsAtVanish = ServiceNotifier.shared.exits
+missPast(vanished, .unavailable)
+expect(vanished.snapshot.phase == .stopped && vanished.managedRecord == nil
+       && !vanished.snapshot.isManaged && vanished.lastUnexpectedExitPID == ownedPID
+       && ServiceNotifier.shared.exits == exitsAtVanish + 1 && vanished.autoRestartWorkItem != nil,
+       "an unavailable port with the process gone was not reported as stopped")
+vanished.cancelPendingAutoRestart()
+print("PASS an unavailable port past the grace period with the process gone reports stopped")
+
+let silentGate = fixture()
+ProbeLiveness.pids = [ownedPID]
+silentGate.observedPID = nil
+unreachablePast(silentGate, .indeterminate(pid: nil), alive: true,
+                what: "an inconclusive gate with the process alive")
+print("PASS an inconclusive gate past the grace period keeps an alive managed service as unreachable")
+
+let taken = fixture()
+ProbeLiveness.pids = [ownedPID]
+taken.observedPID = 9999
+let exitsAtTake = ServiceNotifier.shared.exits
+// Misses run past the grace period while the port is answering to another
+// process: the port is someone else's now, whatever our process is doing.
+taken.applyProbe(.unavailable, port: 3080)
+taken.probeMissSince = Date().addingTimeInterval(-7)
+taken.applyProbe(.unavailable, port: 3080)
+expect(taken.snapshot.phase == .portConflict && taken.managedRecord == nil
+       && !taken.snapshot.isManaged && taken.snapshot.message == L(.portUsedByPID, ["port": "3080", "pid": "9999"])
+       && taken.snapshot.pid == 9999 && ServiceNotifier.shared.exits == exitsAtTake && taken.autoRestartWorkItem == nil,
+       "a listener with another PID was not reported as a port conflict: \(taken.snapshot.phase)")
+print("PASS a listener with another PID past the grace period reports a port conflict")
+ProbeLiveness.pids = []
+
+// An unreachable service is still ours to stop: the process is alive, so
+// quitting must still stop it rather than leave it running.
+let quitUnreachable = fixture()
+ProbeLiveness.pids = [ownedPID]
+quitUnreachable.applyProbe(.unavailable, port: 3080)
+quitUnreachable.probeMissSince = Date().addingTimeInterval(-7)
+quitUnreachable.applyProbe(.unavailable, port: 3080)
+expect(quitUnreachable.snapshot.phase == .error, "unreachable phase was not set")
+var quitAnswers: [(Bool, String?)] = []
+quitUnreachable.stopServiceForQuit { quitAnswers.append(($0, $1)) }
+pump(until: { !quitAnswers.isEmpty })
+expect(quitUnreachable.stopCount == 1, "Quit and Stop left an unreachable managed process running")
+quitUnreachable.cancelPendingAutoRestart()
+ProbeLiveness.pids = []
+print("PASS quitting still stops an unreachable managed service")
 
 // A Start or Restart that waits on a port gate which cannot answer must not
 // leave the app in a busy phase: the poll applies no probe while busy, so
@@ -1254,7 +1433,24 @@ with tempfile.TemporaryDirectory(prefix="dsh-service-identity-", dir="/tmp") as 
                     str(main), "-o", str(binary)], check=True, timeout=120)
     state = root / "state"
     state.mkdir()
-    subprocess.run([str(binary), str(state)], check=True, timeout=30)
+    # Executables for the real lsof/ps helpers. The hanging one ignores the
+    # SIGTERM that `terminate()` sends, so only SIGKILL ends it. It also stops
+    # once orphaned, so a run that fails before the kill leaves nothing behind.
+    hang = state / "lsof-hang"
+    hang.write_text("#!/bin/sh\nexec " + shlex.quote(sys.executable) + " -c "
+                    + shlex.quote("import os, signal, sys, time\n"
+                                  "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                                  "open(sys.argv[1], 'w').write(str(os.getpid()))\n"
+                                  "while os.getppid() != 1:\n"
+                                  "    time.sleep(0.5)") + " "
+                    + shlex.quote(str(state / "lsof-hang.pid")) + "\n")
+    (state / "lsof-pad").write_text("#!/bin/sh\nprintf '  4321 \\n\\n'\n")
+    (state / "lsof-fail").write_text("#!/bin/sh\nprintf '4321\\n'\nexit 3\n")
+    (state / "ps-fail").write_text("#!/bin/sh\nprintf '01:02\\n'\nexit 3\n")
+    (state / "ps-pad").write_text("#!/bin/sh\nprintf '  01:02  \\n'\n")
+    for script in ("lsof-hang", "lsof-pad", "lsof-fail", "ps-fail", "ps-pad"):
+        (state / script).chmod(0o700)
+    subprocess.run([str(binary), str(state)], check=True, timeout=60)
     # Re-verify the exact cleanup target before TemporaryDirectory removes it.
     assert root.resolve() == Path(temporary).resolve() and root.parent == Path("/tmp").resolve()
 assert not root.exists(), "temporary test cache was not cleaned up"

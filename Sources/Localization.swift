@@ -114,6 +114,7 @@ final class Localization {
         case portAlreadyInUse, portServedByOther, portUsedByPID
         case portNowHeldByOther, portNowHeldByPID, portUsedByAnotherApp
         case portHeldNotHarness, portBusyLeftRunning, portCouldNotConfirmFree, restartStoppedCouldNotConfirmFree
+        case serviceUnreachable
 
         // ServiceManager: stop outcomes
         case stillResponding, oldStillListening, externalStillListening
@@ -414,6 +415,9 @@ final class Localization {
         .notStartedByUsWontStop: "This service was not started by DSH Bar, so it will not be stopped.",
         .startedByUsUseNormal: "This service was started by DSH Bar, so use the normal Stop and Restart actions.",
         .notTheServiceAnymore: "That process is no longer the service on this port. Refresh and try again.",
+
+        // ServiceManager: the process outlives its port
+        .serviceUnreachable: "The DeepSeek Harness process is running but not answering on port {port}.",
 
         // ServiceManager: port conditions
         .portAlreadyInUse: "Port {port} is already in use.",
@@ -718,6 +722,9 @@ final class Localization {
         .notStartedByUsWontStop: "该服务不是 DSH Bar 启动的，不会被停止。",
         .startedByUsUseNormal: "该服务由 DSH Bar 启动，请使用常规的停止与重启操作。",
         .notTheServiceAnymore: "该进程已不再是此端口上的服务。请刷新后重试。",
+
+        // ServiceManager: the process outlives its port
+        .serviceUnreachable: "DeepSeek Harness 进程仍在运行，但在端口 {port} 上没有响应。",
 
         // ServiceManager: port conditions
         .portAlreadyInUse: "端口 {port} 已被占用。",
