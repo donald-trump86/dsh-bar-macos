@@ -1262,6 +1262,24 @@ expect(offMain.snapshot.phase == .error && offMain.managedRecord?.pid == ownedPI
 ServiceManager.lsofPath = "/unused/lsof"
 print("PASS the poll resolves the listener PID off the main thread")
 
+// The real unreachable situation: nobody listens on the port, so the off-main
+// lookup answers nothing. The poll has already looked, and no later step of
+// it may fork `lsof` on the main thread to look again.
+let offMainNoListener = fixture()
+offMainNoListener.observedPID = nil
+ProbeLiveness.pids = [ownedPID]
+offMainNoListener.probeMissSince = Date().addingTimeInterval(-7)
+offMainNoListener.listening = false   // the gate refuses: `.unavailable`
+ServiceManager.mainThreadLookups = 0
+var polledNoListener = false
+offMainNoListener.checkStatus { _ in polledNoListener = true }
+pump(until: { polledNoListener })
+expect(ServiceManager.mainThreadLookups == 0,
+       "with no listener on the port, the poll looked the listener PID up on the main thread \(ServiceManager.mainThreadLookups) time(s)")
+expect(offMainNoListener.snapshot.phase == .error && offMainNoListener.managedRecord?.pid == ownedPID,
+       "an unavailable managed service with no listener was not held as unreachable: \(offMainNoListener.snapshot.phase)")
+print("PASS with no listener on the port, the poll still never looks it up on the main thread")
+
 // A Start or Restart that waits on a port gate which cannot answer must not
 // leave the app in a busy phase: the poll applies no probe while busy, so
 // Start/Stop/Restart would all refuse with opInProgress and the idle actions

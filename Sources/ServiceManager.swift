@@ -481,11 +481,12 @@ final class ServiceManager {
         return startedAt != nil
     }
 
-    /// `listenerPID` is the answer of a listener lookup the caller already made
-    /// off the main queue for an `.unavailable` result; `nil` when it did not
-    /// look, which the poll below then does itself (only ever from a caller on
-    /// a background queue).
-    private func applyProbe(_ result: ProbeResult, listenerPID lookedUp: Int32? = nil, port: Int) {
+    /// `lookedUp` is the answer of a listener lookup the caller already made
+    /// off the main queue for an `.unavailable` result. It is `nil` when the
+    /// caller did not look, and `some(nil)` when it looked and found nobody:
+    /// only the first case makes the unanswered probe look on its own (which
+    /// then only a caller on a background queue ever does).
+    private func applyProbe(_ result: ProbeResult, listenerPID lookedUp: Int32?? = nil, port: Int) {
         switch result {
         case let .harness(pid, startedAt):
             probeMissSince = nil
@@ -519,15 +520,15 @@ final class ServiceManager {
                     ?? L(.portAlreadyInUse, ["port": "\(port)"])
                 $0.isManaged = false
             }
-        case let .indeterminate(listener):
-            applyUnansweredProbe(listenerPID: listener, result: result, port: port)
+        case let .indeterminate(pid):
+            applyUnansweredProbe(listenerPID: pid, result: result, port: port)
         case .unavailable:
             applyUnansweredProbe(listenerPID: lookedUp, result: .unavailable, port: port)
         }
     }
 
     /// A port that did not answer as the service, or did not answer at all.
-    private func applyUnansweredProbe(listenerPID listener: Int32?, result: ProbeResult, port: Int) {
+    private func applyUnansweredProbe(listenerPID lookedUp: Int32?? = nil, result: ProbeResult, port: Int) {
         // Neither result proves the port is free, and a refusal can even
         // arrive while the service is alive under load. A running service
         // is therefore held for a grace period measured in time (not ticks,
@@ -543,17 +544,21 @@ final class ServiceManager {
             if managedRecord?.port == port {
                 // `.unavailable` says nothing about who holds the port, so
                 // ask; an inconclusive gate already carries its answer.
-                // The poll looks the listener up on its own queue before it
-                // gets here; a caller with no answer has one looked up now,
-                // which only a background-queue caller ever does.
-                var listener = listener
-                if listener == nil, case .unavailable = result { listener = listenerPID(on: port) }
+                // The poll has already looked, and passes what it found,
+                // `nil` included. Any other caller has not looked: it is on a
+                // background queue, so the lookup is made here.
+                var found: Int32?
+                switch result {
+                case let .indeterminate(pid): found = pid          // the gate asked already
+                case .unavailable: found = lookedUp ?? listenerPID(on: port)
+                default: break
+                }
                 // A dead process is a confirmed loss whatever the port says
                 // (an exited child can leave a stale PID behind), so it falls
                 // through to the stopped path below.
                 switch managedProcessState() {
                 case .alive:
-                    if let listener, let record = managedRecord, listener != record.pid {
+                    if let found, let record = managedRecord, found != record.pid {
                         // The port answers the door to someone else: say so,
                         // as for any other foreign listener, without calling
                         // it a crash of ours.
@@ -563,8 +568,8 @@ final class ServiceManager {
                         updateSnapshot {
                             $0.phase = .portConflict
                             $0.port = port
-                            $0.pid = listener
-                            $0.message = L(.portUsedByPID, ["port": "\(port)", "pid": "\(listener)"])
+                            $0.pid = found
+                            $0.message = L(.portUsedByPID, ["port": "\(port)", "pid": "\(found)"])
                             $0.startedAt = nil
                             $0.isManaged = false
                         }
