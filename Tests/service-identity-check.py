@@ -725,6 +725,39 @@ for gate in [ServiceManager.PortGate.inconclusive, .closed] {
 ProbeLiveness.pids = pidsBefore
 print("PASS a service started after a refused stop still reports its own exit")
 
+// The refused stop keeps the record, and the very next poll may find the
+// service answering again. That answer re-proves the identity, so nothing of
+// the refused request is pending any more: a service that dies afterwards was
+// lost without being asked to, and has to be reported like any other.
+let recovered = fixture()
+recovered.finishStop(result: .stopped, probe: .indeterminate(pid: nil), port: 3080) { success, _ in
+    expect(!success, "a stop whose post-stop probe could not answer was reported as a clean stop")
+}
+ProbeLiveness.pids = [ownedPID]   // the recorded process is alive
+ProbeTransport.body = "dsh web"   // and answers as the harness
+poll(recovered, expectedHealthy: true)
+expect(recovered.snapshot.phase == .running && recovered.snapshot.isManaged
+       && recovered.snapshot.pid == ownedPID,
+       "a service that answered after a refused stop was not published as the managed service")
+let refusalStillPending = recovered.unconfirmedStopPending
+// It dies later, unasked.
+ProbeTransport.body = nil
+recovered.gate = .closed
+recovered.observedPID = nil
+ProbeLiveness.pids = []
+recovered.probeMissSince = Date().addingTimeInterval(-7)
+let exitsBeforeCrash = ServiceNotifier.shared.exits
+poll(recovered, expectedHealthy: false)
+expect(recovered.lastUnexpectedExitPID == ownedPID
+       && ServiceNotifier.shared.exits == exitsBeforeCrash + 1
+       && recovered.autoRestartWorkItem != nil,
+       "a service that recovered from a refused stop lost its crash report")
+expect(!refusalStillPending,
+       "a service proven healthy after a refused stop still carried the refusal")
+recovered.cancelPendingAutoRestart()
+ProbeLiveness.pids = pidsBefore
+print("PASS a service that recovers from a refused stop reports its own crash again")
+
 func startOccupied(_ manager: ServiceManager) {
     var callbacks: [Bool] = []
     manager.startService { success, message in
