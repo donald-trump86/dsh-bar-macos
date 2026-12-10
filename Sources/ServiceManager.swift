@@ -487,15 +487,20 @@ final class ServiceManager {
 
     /// Health and ownership are independent: keep a previously verified record
     /// through inconclusive observations, but only claim management on a match.
-    private func matchesManagedIdentity(pid: Int32?, startedAt: Date?, port: Int) -> Bool {
+    /// `state` is the liveness answer a caller already read off the main queue
+    /// (the status poll does); a caller that passes none — a one-shot user
+    /// action — reads it here.
+    private func matchesManagedIdentity(pid: Int32?, startedAt: Date?, port: Int,
+                                        state: ManagedProcessState? = nil) -> Bool {
         guard let record = managedRecord, record.port == port else { return false }
         // An unknown listener is not a different listener. `lsof` answers
         // nothing when it times out or loses the race with the listener, and
         // that silence used to make our own Web look external for a poll,
-        // refusing Stop and Restart. The record and the process still agree,
-        // so they carry the claim; a known PID or start time that differs is
-        // still conclusive and clears it below.
-        guard let pid else { return managedProcessIsAlive() }
+        // refusing Stop and Restart. The listener is the unknown here: what
+        // agrees is the record and the process, with each other, so they carry
+        // the claim; a known PID or start time that differs is still
+        // conclusive and clears it below.
+        guard let pid else { return (state ?? managedProcessState()) == .alive }
         if record.pid != pid || startedAt.map({ abs($0.timeIntervalSince(record.startedAt)) >= 5 }) == true {
             clearManagedRecord()
             authenticatedURL = nil
@@ -514,14 +519,19 @@ final class ServiceManager {
         switch result {
         case let .harness(pid, startedAt):
             probeMissSince = nil
-            let isManaged = matchesManagedIdentity(pid: pid, startedAt: startedAt, port: port)
+            let isManaged = matchesManagedIdentity(pid: pid, startedAt: startedAt, port: port, state: resolved)
             if managedRecord?.port != port {
                 authenticatedURL = nil
             }
             updateSnapshot {
                 $0.phase = .running
                 $0.port = port
-                $0.pid = pid
+                // The claim rests on the recorded process when `lsof` named
+                // nobody, so the PID it rests on is kept: `openBrowser` matches
+                // the record against the snapshot before trusting the
+                // authenticated URL, and an unmanaged poll still reports the
+                // PID it observed (or none).
+                $0.pid = pid ?? (isManaged ? managedRecord?.pid : nil)
                 $0.startedAt = startedAt ?? $0.startedAt
                 $0.message = isManaged ? nil : L(.externalService)
                 $0.isManaged = isManaged
@@ -530,7 +540,8 @@ final class ServiceManager {
         case let .foreign(pid):
             probeMissSince = nil
             if managedRecord?.port == port {
-                _ = matchesManagedIdentity(pid: pid, startedAt: pid.flatMap(processStartDate), port: port)
+                _ = matchesManagedIdentity(pid: pid, startedAt: pid.flatMap(processStartDate),
+                                           port: port, state: resolved)
             }
             if managedRecord?.port != port {
                 authenticatedURL = nil
