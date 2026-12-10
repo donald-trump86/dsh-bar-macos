@@ -21,6 +21,11 @@ def main() -> None:
     prepare = extract(source, "func prepareForTermination()")
     stop = extract(source, "func stopServiceForQuit(completion: @escaping (Bool, String?) -> Void)")
     terminate = extract(delegate, "func applicationShouldTerminate(_ sender: NSApplication)")
+    # The action is `private` in the app; the fixture calls it from the case
+    # body, so the declaration text is changed for that one word only.
+    quit_and_stop = extract(delegate, "@objc private func didSelectQuitAndStopService()")
+    assert quit_and_stop.startswith("@objc private func didSelectQuitAndStopService()")
+    quit_and_stop = quit_and_stop.replace("@objc private func", "@objc func", 1)
     postpone = extract(updater, "func updater(")
     fields = "\n".join(re.findall(r"^    private var lifecycleIdle(?:Actions|DrainScheduled)[^\n]+", source, re.M))
     quit_fields = "\n".join(re.findall(r"^    private var (?:pendingQuitStopsService|terminationReplyPending)[^\n]+", delegate, re.M))
@@ -103,11 +108,15 @@ final class NSApplication {
         expect(HotKeyManager.shared.monitorStops == 1, "termination must release shortcut recovery once")
         replies += 1
     }
+    // Stands for `terminate(nil)`: counts the request, never really quits.
+    func terminate(_ sender: Any?) { replies += 1 }
 }
 final class DelegateProbe {
 QUIT_FIELDS
 TERMINATE
+QUIT_AND_STOP
     func requestStop() { pendingQuitStopsService = true }
+    func wantsStop() -> Bool { pendingQuitStopsService }
 }
 final class SPUUpdater {}
 final class SUAppcastItem {}
@@ -250,6 +259,20 @@ service.setPhase(.error)
 drain()
 expect(NSApplication.shared.replies == 1 && service.stopCalls == 0)
 print("PASS actual quit delegate: delayed reply, repeated requests, owned stop and external safety")
+// Real "Quit and Stop" action: a held service in the error phase (unreachable)
+// is still ours to stop, the same condition the menu item is enabled on.
+service = reset(.error)
+let unreachableQuit = DelegateProbe()
+unreachableQuit.didSelectQuitAndStopService()
+expect(NSApplication.shared.replies == 1 && unreachableQuit.wantsStop() == true,
+       "Quit and Stop on an unreachable service quit without asking to stop it")
+service = reset(.running)
+service.snapshot.isManaged = false
+let unownedQuit = DelegateProbe()
+unownedQuit.didSelectQuitAndStopService()
+expect(NSApplication.shared.replies == 1 && unownedQuit.wantsStop() == false,
+       "Quit and Stop asked to stop a service that is not ours")
+print("PASS actual Quit and Stop action stops a held unreachable service and leaves an external one alone")
 // Quit must join installer cleanup before handling the service or replying.
 service = reset(.running)
 let installerQuit = DelegateProbe()
@@ -287,7 +310,7 @@ print("PASS actual Sparkle hook: postponement settles lifecycle without stopping
         "PHASE": extract(source, "enum ServicePhase: String, Equatable"),
         "FIELDS": fields, "IDLE": idle, "SCHEDULE": schedule, "UPDATE": update,
         "PREPARE": prepare, "STOP": stop, "QUIT_FIELDS": quit_fields,
-        "TERMINATE": terminate, "POSTPONE": postpone,
+        "TERMINATE": terminate, "POSTPONE": postpone, "QUIT_AND_STOP": quit_and_stop,
     }
     for marker, body in replacements.items():
         fixture = fixture.replace("\n" + marker + "\n", "\n" + body + "\n")

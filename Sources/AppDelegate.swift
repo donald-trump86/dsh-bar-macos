@@ -492,7 +492,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let snapshot = ServiceManager.shared.snapshot
         // Only a service we started is ours to stop. For anything else, say so
         // instead of quietly doing nothing, then quit with the service intact.
-        guard snapshot.isRunning, snapshot.isManaged else {
+        // A held unreachable service is in the error phase but still ours, so
+        // the guard is the menu item's own condition.
+        guard snapshot.isManaged else {
             NSApplication.shared.terminate(nil)
             return
         }
