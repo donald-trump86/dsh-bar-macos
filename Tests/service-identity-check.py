@@ -1218,6 +1218,31 @@ expect(quitUnreachable.snapshot.phase == .stopped && !quitUnreachable.snapshot.i
 quitUnreachable.cancelPendingAutoRestart()
 print("PASS quitting stops an unreachable managed service by identity when it is not listening")
 
+// A Start on a service we still hold (unreachable, in the error phase) must
+// not launch a second `dsh web` beside the live one: it takes the restart
+// path, which stops the old process first.
+let retryStart = fixture()
+ProbeLiveness.pids = [ownedPID]
+let retryChild = UnreachableChildProcess(pid: ownedPID)
+retryStart.launchedProcess = retryChild
+retryStart.applyProbe(.unavailable, port: 3080)
+retryStart.probeMissSince = Date().addingTimeInterval(-7)
+retryStart.applyProbe(.unavailable, port: 3080)
+expect(retryStart.snapshot.phase == .error, "unreachable phase was not set")
+retryStart.listening = false
+retryStart.stopResult = .none
+retryStart.inertLaunchSucceeds = true
+retryStart.launchChildRunning = false
+var retryAnswers: [(Bool, String?)] = []
+retryStart.startService { retryAnswers.append(($0, $1)) }
+pump(until: { !retryAnswers.isEmpty }, seconds: 20)
+expect(retryStart.stopCount == 1, "Retry Start launched without stopping the live unreachable process")
+expect(retryChild.stopped == 1, "Retry Start left the live unreachable process running: \(retryAnswers)")
+expect(retryStart.launchCount == 1 && retryAnswers.first?.0 == true,
+       "Retry Start did not relaunch after the stop: \(retryAnswers)")
+ProbeLiveness.pids = []
+print("PASS Retry Start on an unreachable service stops the live process before launching")
+
 // `applyProbe` runs on the main queue. The listener lookup forks `lsof`, which
 // may hang for the helper deadline, so it must never run there: the poll
 // resolves the listener on its own queue and hands the answer over.

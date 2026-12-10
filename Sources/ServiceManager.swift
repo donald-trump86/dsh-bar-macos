@@ -880,6 +880,13 @@ final class ServiceManager {
     // MARK: - Service Lifecycle
 
     func startService(completion: @escaping (Bool, String?) -> Void) {
+        // A service we still hold is alive but not answering
+        // (`serviceUnreachable`): starting beside it would orphan it. The
+        // restart path stops it first and then launches.
+        if !snapshot.phase.isBusy, managedRecord != nil, managedProcessIsAlive() {
+            restartService(completion: completion)
+            return
+        }
         beginLaunch(acknowledgeCrash: true, completion: completion)
     }
 
@@ -1109,6 +1116,10 @@ final class ServiceManager {
             }
 
             DispatchQueue.main.async {
+                // The stop script only kills a listener. A process that
+                // outlived its port is not one, so the script answered NONE
+                // and left it alive: end it by identity before the relaunch.
+                self.terminateUnreachableProcess()
                 self.clearManagedRecord()
                 self.launchAndWait(stoppedBeforeLaunch: true, completion: finish)
             }

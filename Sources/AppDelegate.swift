@@ -367,8 +367,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // An externally started Harness stays controllable, but the menu labels
         // say so and the action asks for confirmation naming the process.
         let externallyStarted = snapshot.isRunning && !snapshot.isManaged
+        // A service we hold can be unreachable (`serviceUnreachable`): not
+        // running, but still ours to restart or stop. Its URL is not usable.
         toggleServiceMenuItem.isEnabled = !busy
-        restartMenuItem.isEnabled = snapshot.isRunning && !busy
+        restartMenuItem.isEnabled = snapshot.isManaged && !busy
         openWebMenuItem.isEnabled = snapshot.isRunning
         copyUrlMenuItem.isEnabled = snapshot.isRunning
 
@@ -392,8 +394,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let base = statusTitle(for: snapshot)
         statusItem.button?.toolTip = ServiceManager.shared.recoveryNotice.map { "\(base) — \($0)" } ?? base
 
-        // Nothing of ours is running, so there is nothing to stop on the way out.
-        quitAndStopMenuItem.isEnabled = snapshot.isRunning && snapshot.isManaged
+        // Nothing of ours is running, so there is nothing to stop on the way
+        // out. A held unreachable service is in the error phase but still ours.
+        quitAndStopMenuItem.isEnabled = snapshot.isManaged
     }
 
     @objc private func didSelectOpenWeb() {
