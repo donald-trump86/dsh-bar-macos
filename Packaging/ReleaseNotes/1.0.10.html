@@ -1,0 +1,11 @@
+<h3>What's changed</h3>
+<ul>
+<li>A service DSH Bar started is no longer reported as stopped while its process is still running. When the port stops answering, DSH Bar checks the process it started and reports that the service is running but not answering on its port, instead of dropping it. A real exit is still reported as a crash.</li>
+<li>The status check no longer blocks the interface. Looking up which process listens on the port, and whether the recorded process is still alive, now happens off the main thread.</li>
+<li>When a port check cannot name the process that is listening, DSH Bar keeps the service it started instead of treating it as someone else's. A check that answered for an older service is never applied to one that was started in the meantime.</li>
+<li>A service that outlived its port can now be stopped. Stop and Quit and Stop end it by identity even when it is not listening, and Retry Start stops the live process first and then launches.</li>
+<li>Stop no longer reports success when the port cannot be confirmed free. DSH Bar keeps the service as it was, says that the port state could not be confirmed, and lets the next check decide. If the process then turns out to be gone, the service is shown as stopped — it is not reported as a crash and it is not restarted automatically. If the service answers on its port again instead, the refusal is over and a later exit is reported as a crash again.</li>
+<li>A service that is already stopped no longer redraws the status every two seconds.</li>
+<li>Restart and Quit and Stop are now available for a service DSH Bar still holds even when that service is not answering.</li>
+<li>The uptime shown in the status menu and the dashboard is translated in every case, including when it is under an hour.</li>
+</ul>
