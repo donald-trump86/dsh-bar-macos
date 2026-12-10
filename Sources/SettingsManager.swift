@@ -150,24 +150,18 @@ final class SettingsManager {
     // MARK: - Launch At Login
     var isLaunchAtLoginEnabled: Bool {
         get {
-            if #available(macOS 13.0, *) {
-                return SMAppService.mainApp.status == .enabled
-            }
-            return UserDefaults.standard.bool(forKey: "DSH_LaunchAtLogin")
+            SMAppService.mainApp.status == .enabled
         }
         set {
-            if #available(macOS 13.0, *) {
-                do {
-                    if newValue {
-                        try SMAppService.mainApp.register()
-                    } else {
-                        try SMAppService.mainApp.unregister()
-                    }
-                } catch {
-                    NSLog("[SettingsManager] LaunchAtLogin toggle failed: \(error.localizedDescription)")
+            do {
+                if newValue {
+                    try SMAppService.mainApp.register()
+                } else {
+                    try SMAppService.mainApp.unregister()
                 }
+            } catch {
+                NSLog("[SettingsManager] LaunchAtLogin toggle failed: \(error.localizedDescription)")
             }
-            UserDefaults.standard.set(newValue, forKey: "DSH_LaunchAtLogin")
         }
     }
     

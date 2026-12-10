@@ -354,9 +354,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
-
-        // The former fixed ⌥⇧H shortcut for Preferences is intentionally removed.
-        HotKeyManager.shared.unregister(id: 2)
     }
 
     private func updateUI(snapshot: ServiceSnapshot) {
