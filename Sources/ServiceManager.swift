@@ -382,17 +382,27 @@ final class ServiceManager {
         guard !checkInFlight else { return }
         checkInFlight = true
         let checkedPort = snapshot.isRunning ? snapshot.port : (managedRecord?.port ?? port)
+        // Whether the port is ours decides how an unanswered poll is read. It
+        // is captured here, because the record may change while the probe runs.
+        let ownedPort = managedRecord?.port == checkedPort
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
             let result = self.probe(port: checkedPort)
+            // An unanswered port says nothing about who holds it. The lookup
+            // forks `lsof`, which can hang for the whole helper deadline, so
+            // it belongs on this queue, never on the main one.
+            var listener: Int32? = nil
+            if case .unavailable = result, ownedPort {
+                listener = self.listenerPID(on: checkedPort)
+            }
             DispatchQueue.main.async {
                 self.checkInFlight = false
                 let expectedPort = self.snapshot.isRunning
                     ? self.snapshot.port
                     : (self.managedRecord?.port ?? self.port)
                 if !self.snapshot.phase.isBusy, expectedPort == checkedPort {
-                    self.applyProbe(result, port: checkedPort)
+                    self.applyProbe(result, listenerPID: listener, port: checkedPort)
                 }
                 let completions = self.pendingCheckCompletions
                 self.pendingCheckCompletions.removeAll()
@@ -471,7 +481,11 @@ final class ServiceManager {
         return startedAt != nil
     }
 
-    private func applyProbe(_ result: ProbeResult, port: Int) {
+    /// `listenerPID` is the answer of a listener lookup the caller already made
+    /// off the main queue for an `.unavailable` result; `nil` when it did not
+    /// look, which the poll below then does itself (only ever from a caller on
+    /// a background queue).
+    private func applyProbe(_ result: ProbeResult, listenerPID lookedUp: Int32? = nil, port: Int) {
         switch result {
         case let .harness(pid, startedAt):
             probeMissSince = nil
@@ -508,7 +522,7 @@ final class ServiceManager {
         case let .indeterminate(listener):
             applyUnansweredProbe(listenerPID: listener, result: result, port: port)
         case .unavailable:
-            applyUnansweredProbe(listenerPID: nil, result: .unavailable, port: port)
+            applyUnansweredProbe(listenerPID: lookedUp, result: .unavailable, port: port)
         }
     }
 
@@ -529,6 +543,9 @@ final class ServiceManager {
             if managedRecord?.port == port {
                 // `.unavailable` says nothing about who holds the port, so
                 // ask; an inconclusive gate already carries its answer.
+                // The poll looks the listener up on its own queue before it
+                // gets here; a caller with no answer has one looked up now,
+                // which only a background-queue caller ever does.
                 var listener = listener
                 if listener == nil, case .unavailable = result { listener = listenerPID(on: port) }
                 // A dead process is a confirmed loss whatever the port says

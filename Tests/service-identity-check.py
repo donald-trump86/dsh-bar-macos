@@ -207,6 +207,8 @@ final class ServiceManager {
     // Executables the real `lsof` / `ps` helpers run; nothing forks unless a
     // case replaces these.
     static var lsofPath = "/unused/lsof"
+    // Calls of the listener seam from the main thread; the poll must make none.
+    static var mainThreadLookups = 0
     static var psPath = "/unused/ps"
     let session: URLSession
     init() {
@@ -238,7 +240,10 @@ final class ServiceManager {
         if !gateQueue.isEmpty { return gateQueue.removeFirst() }
         return gate ?? (isPortListening(port) ? .open : .closed)
     }
-    func listenerPID(on port: Int) -> Int32? { observedPID }
+    func listenerPID(on port: Int) -> Int32? {
+        if Thread.isMainThread { Self.mainThreadLookups += 1 }
+        return observedPID
+    }
     func processStartDate(pid: Int32) -> Date? { observedStart }
     func livenessStart(pid: Int32) -> Date? { livenessViaPs ? forkedProcessStartDate(pid: pid) : observedStart }
     func findDshBinary() -> String? { "/fake/dsh" }
@@ -1212,6 +1217,25 @@ expect(quitUnreachable.snapshot.phase == .stopped && !quitUnreachable.snapshot.i
        "Quit and Stop left an unreachable service still managed: \(quitUnreachable.snapshot.phase)")
 quitUnreachable.cancelPendingAutoRestart()
 print("PASS quitting stops an unreachable managed service by identity when it is not listening")
+
+// `applyProbe` runs on the main queue. The listener lookup forks `lsof`, which
+// may hang for the helper deadline, so it must never run there: the poll
+// resolves the listener on its own queue and hands the answer over.
+let offMain = fixture()
+ProbeLiveness.pids = [ownedPID]
+offMain.probeMissSince = Date().addingTimeInterval(-7)
+ServiceManager.lsofPath = fixtureCommand("lsof-pad")
+offMain.listening = false   // the gate refuses: `.unavailable`
+ServiceManager.mainThreadLookups = 0
+var polled = false
+offMain.checkStatus { _ in polled = true }
+pump(until: { polled })
+expect(ServiceManager.mainThreadLookups == 0,
+       "the poll looked up the listener PID on the main thread \(ServiceManager.mainThreadLookups) time(s)")
+expect(offMain.snapshot.phase == .error && offMain.managedRecord?.pid == ownedPID,
+       "an unavailable managed service was not held as unreachable through the poll: \(offMain.snapshot.phase)")
+ServiceManager.lsofPath = "/unused/lsof"
+print("PASS the poll resolves the listener PID off the main thread")
 
 // A Start or Restart that waits on a port gate which cannot answer must not
 // leave the app in a busy phase: the poll applies no probe while busy, so
