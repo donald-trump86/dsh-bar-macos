@@ -614,6 +614,60 @@ cleared(stopped)
 expect(stopped.snapshot.phase == .stopped, "successful stop did not publish stopped")
 print("PASS failed stop preserves identity without version claim; successful stop clears launch state")
 
+// A stop script that reports success while the post-stop probe cannot answer
+// must not be read as a clean stop: the question "is the port free?" is still
+// open, so nothing may be terminated, the managed identity must survive, and
+// the callback must say the port could not be confirmed free.
+let unconfirmed = fixture()
+let keptChild = UnreachableChildProcess(pid: ownedPID)
+let keptWriter = LogWriterProcess()
+unconfirmed.launchedProcess = keptChild
+unconfirmed.launchedLogWriter = keptWriter
+unconfirmed.stopResult = .stopped
+unconfirmed.gate = .inconclusive
+unconfirmed.observedPID = nil
+let pidsBefore = ProbeLiveness.pids
+let signalledBefore = ProbeLiveness.signalled.count
+let cleanupsBefore = ServiceManager.failedLaunchCleanups
+ProbeLiveness.pids = [ownedPID]   // the recorded child still resolves and is running
+LRecorder.reset()
+var unconfirmedStops: [(Bool, String?)] = []
+unconfirmed.stopService { success, message in unconfirmedStops.append((success, message)) }
+pump(until: { !unconfirmedStops.isEmpty })
+expect(unconfirmed.stopCount == 1, "the stop script did not run exactly once")
+expect(unconfirmedStops.count == 1 && unconfirmedStops[0].0 == false,
+       "a stop whose post-stop probe could not answer was reported as a clean stop")
+expect(unconfirmed.snapshot.phase == .error,
+       "a stop whose post-stop probe could not answer did not publish the error phase")
+expect(unconfirmedStops[0].1 == "restartStoppedCouldNotConfirmFree"
+       && unconfirmed.snapshot.message == "restartStoppedCouldNotConfirmFree",
+       "an unconfirmed stop did not explain that the port could not be confirmed free")
+expect(LRecorder.calls.contains { $0.key == "restartStoppedCouldNotConfirmFree"
+                                  && $0.values["port"] == "3080" },
+       "the unconfirmed-stop message did not name the port")
+expect(!LRecorder.calls.contains { $0.key == "portUsedByAnotherApp" },
+       "an unanswered post-stop probe was reported as a foreign listener")
+expect(unconfirmed.managedRecord?.pid == ownedPID
+       && ServiceManager.loadManagedRecord()?.pid == ownedPID,
+       "an unconfirmed stop erased the managed record")
+expect(FileManager.default.fileExists(atPath: ServiceManager.managedRecordURL.path),
+       "an unconfirmed stop erased the persisted managed record")
+expect(FileManager.default.fileExists(atPath: unconfirmed.pidFileURL.path),
+       "an unconfirmed stop erased the PID file")
+expect(unconfirmed.authenticatedURL == auth,
+       "an unconfirmed stop erased the authenticated URL")
+expect(unconfirmed.launchedProcess === keptChild as Process
+       && unconfirmed.launchedLogWriter === keptWriter,
+       "an unconfirmed stop dropped the launched process or its log writer")
+expect(keptChild.stopped == 0 && keptChild.alive
+       && ServiceManager.failedLaunchCleanups == cleanupsBefore
+       && ProbeLiveness.signalled.count == signalledBefore,
+       "an unconfirmed stop terminated the managed process")
+expect(unconfirmed.snapshot.isManaged,
+       "an unconfirmed stop stopped claiming a service it still owns")
+ProbeLiveness.pids = pidsBefore
+print("PASS a stop whose post-stop probe cannot answer keeps the managed service and reports the unconfirmed port")
+
 func startOccupied(_ manager: ServiceManager) {
     var callbacks: [Bool] = []
     manager.startService { success, message in
@@ -1664,7 +1718,21 @@ for managed in [true, false] {
 print("PASS a restart onto a port that cannot be confirmed free is refused and leaves the service alone")
 '''
 program = (header + "enum Key: String { case " + ", ".join(keys) + " }\n"
-           + "func L(_ key: Key, _ values: [String: String] = [:]) -> String { key.rawValue }\n"
+           # `L` still answers the bare key, so every existing case is unchanged;
+           # the recorder only lets a case assert which interpolation values a
+           # message was built with. The lock keeps it safe from worker queues.
+           + "enum LRecorder {\n"
+             "    static let lock = NSLock()\n"
+             "    static var calls: [(key: String, values: [String: String])] = []\n"
+             "    static func reset() { lock.lock(); calls = []; lock.unlock() }\n"
+             "    static func record(_ key: String, _ values: [String: String]) {\n"
+             "        lock.lock(); calls.append((key, values)); lock.unlock()\n"
+             "    }\n"
+             "}\n"
+             "func L(_ key: Key, _ values: [String: String] = [:]) -> String {\n"
+             "    LRecorder.record(key.rawValue, values)\n"
+             "    return key.rawValue\n"
+             "}\n"
            + models + transport + constants + "\n" + members + "\n}\n"
            + extract("private final class HTTPProbeBox", "") + checks)
 # Ignore inherited shared build caches: all products stay in this unique temp root.
