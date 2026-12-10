@@ -392,9 +392,13 @@ final class ServiceManager {
             // An unanswered port says nothing about who holds it. The lookup
             // forks `lsof`, which can hang for the whole helper deadline, so
             // it belongs on this queue, never on the main one.
-            var listener: Int32? = nil
+            var listener: Int32?? = nil
+            var state: ManagedProcessState? = nil
             if case .unavailable = result, ownedPort {
                 listener = self.listenerPID(on: checkedPort)
+                // A record restored from disk is identified through `ps`,
+                // which can hang for the helper deadline as well.
+                state = self.managedProcessState()
             }
             DispatchQueue.main.async {
                 self.checkInFlight = false
@@ -402,7 +406,7 @@ final class ServiceManager {
                     ? self.snapshot.port
                     : (self.managedRecord?.port ?? self.port)
                 if !self.snapshot.phase.isBusy, expectedPort == checkedPort {
-                    self.applyProbe(result, listenerPID: listener, port: checkedPort)
+                    self.applyProbe(result, listenerPID: listener, state: state, port: checkedPort)
                 }
                 let completions = self.pendingCheckCompletions
                 self.pendingCheckCompletions.removeAll()
@@ -486,7 +490,8 @@ final class ServiceManager {
     /// caller did not look, and `some(nil)` when it looked and found nobody:
     /// only the first case makes the unanswered probe look on its own (which
     /// then only a caller on a background queue ever does).
-    private func applyProbe(_ result: ProbeResult, listenerPID lookedUp: Int32?? = nil, port: Int) {
+    private func applyProbe(_ result: ProbeResult, listenerPID lookedUp: Int32?? = nil,
+                            state resolved: ManagedProcessState? = nil, port: Int) {
         switch result {
         case let .harness(pid, startedAt):
             probeMissSince = nil
@@ -523,12 +528,13 @@ final class ServiceManager {
         case let .indeterminate(pid):
             applyUnansweredProbe(listenerPID: pid, result: result, port: port)
         case .unavailable:
-            applyUnansweredProbe(listenerPID: lookedUp, result: .unavailable, port: port)
+            applyUnansweredProbe(listenerPID: lookedUp, state: resolved, result: .unavailable, port: port)
         }
     }
 
     /// A port that did not answer as the service, or did not answer at all.
-    private func applyUnansweredProbe(listenerPID lookedUp: Int32?? = nil, result: ProbeResult, port: Int) {
+    private func applyUnansweredProbe(listenerPID lookedUp: Int32?? = nil, state resolved: ManagedProcessState? = nil,
+                                       result: ProbeResult, port: Int) {
         // Neither result proves the port is free, and a refusal can even
         // arrive while the service is alive under load. A running service
         // is therefore held for a grace period measured in time (not ticks,
@@ -556,7 +562,7 @@ final class ServiceManager {
                 // A dead process is a confirmed loss whatever the port says
                 // (an exited child can leave a stale PID behind), so it falls
                 // through to the stopped path below.
-                switch managedProcessState() {
+                switch resolved ?? managedProcessState() {
                 case .alive:
                     if let found, let record = managedRecord, found != record.pid {
                         // The port answers the door to someone else: say so,

@@ -210,6 +210,9 @@ final class ServiceManager {
     // Calls of the listener seam from the main thread; the poll must make none.
     static var mainThreadLookups = 0
     static var psPath = "/unused/ps"
+    // Liveness checks made on the main thread; the poll must make none, since
+    // a restored record makes each one fork `ps`.
+    static var mainThreadLiveness = 0
     let session: URLSession
     init() {
         let config = URLSessionConfiguration.ephemeral
@@ -245,7 +248,10 @@ final class ServiceManager {
         return observedPID
     }
     func processStartDate(pid: Int32) -> Date? { observedStart }
-    func livenessStart(pid: Int32) -> Date? { livenessViaPs ? forkedProcessStartDate(pid: pid) : observedStart }
+    func livenessStart(pid: Int32) -> Date? {
+        if Thread.isMainThread { Self.mainThreadLiveness += 1 }
+        return livenessViaPs ? forkedProcessStartDate(pid: pid) : observedStart
+    }
     func findDshBinary() -> String? { "/fake/dsh" }
     func runStopScript(port: Int) -> StopResult { stopCount += 1; return stopResult }
     func runExternalStopScript(port: Int, pid: Int32) -> ExternalStopOutcome {
@@ -1279,6 +1285,25 @@ expect(ServiceManager.mainThreadLookups == 0,
 expect(offMainNoListener.snapshot.phase == .error && offMainNoListener.managedRecord?.pid == ownedPID,
        "an unavailable managed service with no listener was not held as unreachable: \(offMainNoListener.snapshot.phase)")
 print("PASS with no listener on the port, the poll still never looks it up on the main thread")
+
+// A record restored from disk is checked through `ps`, which can hang for the
+// helper deadline. The poll must make that check on its own queue, never on
+// the main one, for as long as the service is held past the grace period.
+let offMainRestored = fixture()
+offMainRestored.observedPID = nil
+offMainRestored.launchedProcess = nil   // restored from disk
+ProbeLiveness.pids = [ownedPID]
+offMainRestored.probeMissSince = Date().addingTimeInterval(-7)
+offMainRestored.listening = false   // the gate refuses: `.unavailable`
+ServiceManager.mainThreadLiveness = 0
+var polledRestored = false
+offMainRestored.checkStatus { _ in polledRestored = true }
+pump(until: { polledRestored })
+expect(ServiceManager.mainThreadLiveness == 0,
+       "with a record restored from disk, the poll checked liveness on the main thread \(ServiceManager.mainThreadLiveness) time(s)")
+expect(offMainRestored.snapshot.phase == .error && offMainRestored.managedRecord?.pid == ownedPID,
+       "an unavailable managed service restored from disk was not held as unreachable: \(offMainRestored.snapshot.phase)")
+print("PASS with a record restored from disk, the poll checks liveness off the main thread")
 
 // A Start or Restart that waits on a port gate which cannot answer must not
 // leave the app in a busy phase: the poll applies no probe while busy, so
