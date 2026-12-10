@@ -551,11 +551,17 @@ final class ServiceManager {
         switch result {
         case let .harness(pid, startedAt):
             probeMissSince = nil
-            // The port answers as the service again, so a stop that was refused
-            // did not take effect and nothing of it is pending: the identity is
-            // re-proved here, and a loss seen later is a loss nobody asked for.
-            unconfirmedStopPending = false
             let isManaged = matchesManagedIdentity(pid: pid, startedAt: startedAt, port: port, state: resolved)
+            if isManaged {
+                // The port answers as *our* service again, so a stop that was
+                // refused did not take effect and nothing of it is pending: the
+                // identity is re-proved here, and a loss seen later is a loss
+                // nobody asked for. An answer that is not ours — another harness
+                // on the port while `lsof` names nobody and the recorded process
+                // is gone — proves nothing about the service the user asked to
+                // stop, so the refusal stays pending and is still not a crash.
+                unconfirmedStopPending = false
+            }
             if managedRecord?.port != port {
                 authenticatedURL = nil
             }
