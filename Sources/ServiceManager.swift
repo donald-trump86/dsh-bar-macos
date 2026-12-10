@@ -385,6 +385,10 @@ final class ServiceManager {
         // Whether the port is ours decides how an unanswered poll is read. It
         // is captured here, because the record may change while the probe runs.
         let ownedPort = managedRecord?.port == checkedPort
+        // The answers below describe the record as it is now. The record can
+        // be replaced by a relaunch before they are applied, so its identity
+        // is kept to check that they still describe it then.
+        let checkedRecord = managedRecord
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
@@ -406,7 +410,14 @@ final class ServiceManager {
                 let expectedPort = self.snapshot.isRunning
                     ? self.snapshot.port
                     : (self.managedRecord?.port ?? self.port)
-                if !self.snapshot.phase.isBusy, expectedPort == checkedPort {
+                // A record replaced while this poll ran (a relaunch) is not
+                // the one its answers were computed for: applying them would
+                // read a stale "gone" as the loss of the new process. The
+                // poll is dropped whole; the next one starts from the new
+                // record.
+                let sameRecord = self.managedRecord?.pid == checkedRecord?.pid
+                    && self.managedRecord?.startedAt == checkedRecord?.startedAt
+                if !self.snapshot.phase.isBusy, expectedPort == checkedPort, sameRecord {
                     self.applyProbe(result, listenerPID: listener, state: state, port: checkedPort)
                 }
                 let completions = self.pendingCheckCompletions

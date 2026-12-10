@@ -1324,6 +1324,36 @@ expect(offMainInconclusive.snapshot.phase == .error && offMainInconclusive.manag
        "an inconclusive managed poll did not hold the service as unreachable: \(offMainInconclusive.snapshot.phase)")
 print("PASS after an inconclusive gate, the poll checks liveness off the main thread")
 
+// The poll reads its answers on a background queue and applies them on the
+// main one, so a relaunch can replace the record in between. The answers
+// were computed for the old record: applied to the new one, a stale "gone"
+// would clear the new record and report a crash that did not happen.
+let relaunched = fixture()
+relaunched.launchedProcess = nil   // a record restored from disk: liveness via `ps`
+ProbeLiveness.pids = [ownedPID]   // the PID resolves, so the answer rests on `ps`
+relaunched.observedPID = nil
+relaunched.probeMissSince = Date().addingTimeInterval(-7)
+relaunched.listening = false   // the gate refuses: `.unavailable`
+relaunched.livenessViaPs = true
+ServiceManager.psPath = fixtureCommand("ps-slow")   // answers after 1.5 s: gone
+let exitsAtRelaunch = ServiceNotifier.shared.exits
+var pollRelaunched = false
+relaunched.checkStatus { _ in pollRelaunched = true }
+RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.6))
+// The relaunch finishes while the poll is still waiting for `ps`.
+let newRecord = ServiceManager.ManagedServiceRecord(pid: 4321, port: 3080,
+    startedAt: ownedStart.addingTimeInterval(60), executablePath: "/fake/dsh")
+relaunched.saveManagedRecord(newRecord)
+relaunched.updateSnapshot { $0.pid = 4321; $0.startedAt = newRecord.startedAt }
+pump(until: { pollRelaunched }, seconds: 8)
+expect(relaunched.managedRecord?.pid == 4321 && relaunched.snapshot.isManaged && relaunched.snapshot.phase == .running
+       && relaunched.snapshot.pid == 4321,
+       "a stale poll answer was applied to a relaunched process: \(relaunched.snapshot.phase) isManaged=\(relaunched.snapshot.isManaged) record=\(String(describing: relaunched.managedRecord?.pid))")
+expect(ServiceNotifier.shared.exits == exitsAtRelaunch && relaunched.autoRestartWorkItem == nil && relaunched.stopCount == 0,
+       "a stale poll answer reported a crash of the relaunched process")
+ServiceManager.psPath = "/unused/ps"
+print("PASS a poll answer computed for an older record is not applied to a relaunched process")
+
 // A Start or Restart that waits on a port gate which cannot answer must not
 // leave the app in a busy phase: the poll applies no probe while busy, so
 // Start/Stop/Restart would all refuse with opInProgress and the idle actions
