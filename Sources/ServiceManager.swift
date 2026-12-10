@@ -221,6 +221,22 @@ final class ServiceManager {
         statusObservers.removeValue(forKey: token)
     }
 
+    /// Publishes the one stopped state every path that ends in "nothing of ours
+    /// is running" must publish: the phase, the configured port, no process
+    /// identity, no ownership claim and an optional message. `updateSnapshot`
+    /// drops the running version itself, because a stopped snapshot is never
+    /// running or managed.
+    private func markStopped(message: String?) {
+        updateSnapshot {
+            $0.phase = .stopped
+            $0.port = SettingsManager.shared.port
+            $0.pid = nil
+            $0.startedAt = nil
+            $0.message = message
+            $0.isManaged = false
+        }
+    }
+
     private func updateSnapshot(_ mutation: (inout ServiceSnapshot) -> Void) {
         precondition(Thread.isMainThread)
         mutation(&snapshot)
@@ -647,14 +663,7 @@ final class ServiceManager {
         if ownedByUs {
             clearManagedRecord()
         }
-        updateSnapshot {
-            $0.phase = .stopped
-            $0.port = SettingsManager.shared.port
-            $0.pid = nil
-            $0.startedAt = nil
-            $0.message = nil
-            $0.isManaged = false
-        }
+        markStopped(message: nil)
         if ownedByUs, !wasIntentional {
             handleUnexpectedExit(pid: lostPID, port: port)
         }
@@ -1128,15 +1137,9 @@ final class ServiceManager {
                 // is a stopped service, not one that is still running.
                 DispatchQueue.main.async {
                     self.clearManagedRecord()
-                    self.updateSnapshot {
-                        $0.phase = .stopped
-                        $0.port = SettingsManager.shared.port
-                        $0.pid = nil
-                        $0.startedAt = nil
-                        $0.isManaged = false
-                        $0.runningDshVersion = nil
-                        $0.message = L(.restartStoppedCouldNotConfirmFree, ["port": "\(currentPort)"])
-                    }
+                    self.markStopped(
+                        message: L(.restartStoppedCouldNotConfirmFree, ["port": "\(currentPort)"])
+                    )
                     finish(false, self.snapshot.message)
                 }
                 return
@@ -1317,15 +1320,9 @@ final class ServiceManager {
                 // port, and do not claim the old service is "still listening".
                 DispatchQueue.main.async {
                     self.clearManagedRecord()
-                    self.updateSnapshot {
-                        $0.phase = .stopped
-                        $0.port = SettingsManager.shared.port
-                        $0.isManaged = false
-                        $0.pid = nil
-                        $0.startedAt = nil
-                        $0.runningDshVersion = nil
-                        $0.message = L(.restartStoppedCouldNotConfirmFree, ["port": "\(currentPort)"])
-                    }
+                    self.markStopped(
+                        message: L(.restartStoppedCouldNotConfirmFree, ["port": "\(currentPort)"])
+                    )
                     completion(false, self.snapshot.message)
                 }
                 return
@@ -1413,14 +1410,7 @@ final class ServiceManager {
             launchedLogWriter = nil
             authenticatedURL = nil
             clearManagedRecord()
-            updateSnapshot {
-                $0.phase = .stopped
-                $0.port = SettingsManager.shared.port
-                $0.pid = nil
-                $0.startedAt = nil
-                $0.message = nil
-                $0.isManaged = false
-            }
+            markStopped(message: nil)
             completion(true, nil)
         }
     }
@@ -1485,15 +1475,7 @@ final class ServiceManager {
         if stoppedBeforeLaunch {
             // The record and the authenticated URL were already dropped by the
             // caller that stopped the service, before its launch gate ran.
-            updateSnapshot {
-                $0.phase = .stopped
-                $0.port = SettingsManager.shared.port
-                $0.pid = nil
-                $0.startedAt = nil
-                $0.isManaged = false
-                $0.runningDshVersion = nil
-                $0.message = L(.restartStoppedCouldNotConfirmFree, ["port": "\(port)"])
-            }
+            markStopped(message: L(.restartStoppedCouldNotConfirmFree, ["port": "\(port)"]))
         } else {
             updateSnapshot {
                 $0.phase = previousPhase
@@ -1787,14 +1769,7 @@ final class ServiceManager {
                 launchedLogWriter = nil
                 authenticatedURL = nil
                 clearManagedRecord()
-                updateSnapshot {
-                    $0.phase = .stopped
-                    $0.port = SettingsManager.shared.port
-                    $0.pid = nil
-                    $0.startedAt = nil
-                    $0.message = nil
-                    $0.isManaged = false
-                }
+                markStopped(message: nil)
                 completion(true, nil)
                 return
             }
@@ -1846,14 +1821,7 @@ final class ServiceManager {
             // Drop the persisted identity too, so a later launch never probes or
             // claims a port that this app has already released.
             clearManagedRecord()
-            updateSnapshot {
-                $0.phase = .stopped
-                $0.port = SettingsManager.shared.port
-                $0.pid = nil
-                $0.startedAt = nil
-                $0.message = nil
-                $0.isManaged = false
-            }
+            markStopped(message: nil)
             completion(true, nil)
         }
     }
