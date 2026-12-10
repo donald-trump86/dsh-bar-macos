@@ -389,15 +389,16 @@ final class ServiceManager {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
             let result = self.probe(port: checkedPort)
-            // An unanswered port says nothing about who holds it. The lookup
-            // forks `lsof`, which can hang for the whole helper deadline, so
-            // it belongs on this queue, never on the main one.
+            // An unanswered port says nothing about who holds it or whether
+            // the recorded process lives. Both answers fork a helper (`lsof`,
+            // `ps`), and either can hang for the whole helper deadline, so
+            // both are read here, never on the main queue.
             var listener: Int32?? = nil
             var state: ManagedProcessState? = nil
-            if case .unavailable = result, ownedPort {
-                listener = self.listenerPID(on: checkedPort)
-                // A record restored from disk is identified through `ps`,
-                // which can hang for the helper deadline as well.
+            if ownedPort {
+                // An inconclusive gate already asked, and carries its answer.
+                if case .unavailable = result { listener = self.listenerPID(on: checkedPort) }
+                // A record restored from disk is identified through `ps`.
                 state = self.managedProcessState()
             }
             DispatchQueue.main.async {
@@ -526,7 +527,7 @@ final class ServiceManager {
                 $0.isManaged = false
             }
         case let .indeterminate(pid):
-            applyUnansweredProbe(listenerPID: pid, result: result, port: port)
+            applyUnansweredProbe(listenerPID: pid, state: resolved, result: result, port: port)
         case .unavailable:
             applyUnansweredProbe(listenerPID: lookedUp, state: resolved, result: .unavailable, port: port)
         }

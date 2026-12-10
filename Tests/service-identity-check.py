@@ -1305,6 +1305,25 @@ expect(offMainRestored.snapshot.phase == .error && offMainRestored.managedRecord
        "an unavailable managed service restored from disk was not held as unreachable: \(offMainRestored.snapshot.phase)")
 print("PASS with a record restored from disk, the poll checks liveness off the main thread")
 
+// An inconclusive gate carries its own listener answer, so the poll only
+// looked nothing up; the state of the recorded process was then read on the
+// main thread, forking `ps` there on every check past the grace period.
+let offMainInconclusive = fixture()
+offMainInconclusive.observedPID = nil
+offMainInconclusive.launchedProcess = nil   // restored from disk
+ProbeLiveness.pids = [ownedPID]
+offMainInconclusive.probeMissSince = Date().addingTimeInterval(-7)
+offMainInconclusive.gate = .inconclusive
+ServiceManager.mainThreadLiveness = 0
+var polledInconclusive = false
+offMainInconclusive.checkStatus { _ in polledInconclusive = true }
+pump(until: { polledInconclusive })
+expect(ServiceManager.mainThreadLiveness == 0,
+       "after an inconclusive gate, the poll checked liveness on the main thread \(ServiceManager.mainThreadLiveness) time(s)")
+expect(offMainInconclusive.snapshot.phase == .error && offMainInconclusive.managedRecord?.pid == ownedPID,
+       "an inconclusive managed poll did not hold the service as unreachable: \(offMainInconclusive.snapshot.phase)")
+print("PASS after an inconclusive gate, the poll checks liveness off the main thread")
+
 // A Start or Restart that waits on a port gate which cannot answer must not
 // leave the app in a busy phase: the poll applies no probe while busy, so
 // Start/Stop/Restart would all refuse with opInProgress and the idle actions
@@ -1600,7 +1619,10 @@ with tempfile.TemporaryDirectory(prefix="dsh-service-identity-", dir="/tmp") as 
     (state / "lsof-fail").write_text("#!/bin/sh\nprintf '4321\\n'\nexit 3\n")
     (state / "ps-fail").write_text("#!/bin/sh\nprintf '01:02\\n'\nexit 3\n")
     (state / "ps-pad").write_text("#!/bin/sh\nprintf '  01:02  \\n'\n")
-    for script in ("lsof-hang", "lsof-pad", "lsof-fail", "ps-fail", "ps-pad"):
+    # Answers the start time of a long-gone process, slowly: the poll that
+    # asked is still in flight while the record changes underneath it.
+    (state / "ps-slow").write_text("#!/bin/sh\nsleep 1.5\nprintf '  01:02  \\n'\n")
+    for script in ("lsof-hang", "lsof-pad", "lsof-fail", "ps-fail", "ps-pad", "ps-slow"):
         (state / script).chmod(0o700)
     subprocess.run([str(binary), str(state)], check=True, timeout=60)
     # Re-verify the exact cleanup target before TemporaryDirectory removes it.
