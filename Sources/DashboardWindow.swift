@@ -945,7 +945,7 @@ final class DashboardWindowController: NSWindowController, NSTextFieldDelegate {
 
         var details: [String] = []
         if let pid = snapshot.pid { details.append(L(.pidLabel, ["pid": "\(pid)"])) }
-        if let uptime = snapshot.uptime { details.append(L(.upLabel, ["duration": Self.formatDuration(uptime)])) }
+        if let uptime = snapshot.uptime { details.append(L(.upLabel, ["duration": formatDuration(uptime)])) }
         if snapshot.isRunning {
             details.append(snapshot.runningDshVersion.map { L(.dshRunningVersion, ["version": $0]) }
                 ?? L(.dshRunningVersionUnknown))
@@ -1541,16 +1541,6 @@ final class DashboardWindowController: NSWindowController, NSTextFieldDelegate {
         updateHotKeyAppearance()
     }
     
-    private static func formatDuration(_ interval: TimeInterval) -> String {
-        let total = max(0, Int(interval))
-        let days = total / 86_400
-        let hours = (total % 86_400) / 3_600
-        let minutes = (total % 3_600) / 60
-        if days > 0 { return L(.durationDaysHours, ["days": "\(days)", "hours": "\(hours)"]) }
-        if hours > 0 { return L(.durationHoursMinutes, ["hours": "\(hours)", "minutes": "\(minutes)"]) }
-        return "\(minutes)m"
-    }
-
     // MARK: - Preferences Actions
     @objc private func didChangeLanguage() {
         guard let raw = languagePopup.selectedItem?.representedObject as? String,

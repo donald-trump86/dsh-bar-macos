@@ -206,7 +206,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         var details: [String] = []
         if let pid = snapshot.pid { details.append(L(.pidLabel, ["pid": "\(pid)"])) }
-        if let uptime = snapshot.uptime { details.append(L(.upLabel, ["duration": Self.formatDuration(uptime)])) }
+        if let uptime = snapshot.uptime { details.append(L(.upLabel, ["duration": formatDuration(uptime)])) }
         if snapshot.isRunning {
             details.append(snapshot.runningDshVersion.map { L(.dshRunningVersion, ["version": $0]) }
                 ?? L(.dshRunningVersionUnknown))
@@ -497,16 +497,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         pendingQuitStopsService = true
         NSApplication.shared.terminate(nil)
-    }
-
-    private static func formatDuration(_ interval: TimeInterval) -> String {
-        let total = max(0, Int(interval))
-        let days = total / 86_400
-        let hours = (total % 86_400) / 3_600
-        let minutes = (total % 3_600) / 60
-        if days > 0 { return L(.durationDaysHours, ["days": "\(days)", "hours": "\(hours)"]) }
-        if hours > 0 { return L(.durationHoursMinutes, ["hours": "\(hours)", "minutes": "\(minutes)"]) }
-        return "\(minutes)m"
     }
 }
 

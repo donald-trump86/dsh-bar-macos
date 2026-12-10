@@ -158,7 +158,7 @@ final class Localization {
         case permissionsOpenSettings, permissionsRevealApp, permissionsLater, permissionsOpenFailed
 
         // Durations
-        case durationDaysHours, durationHoursMinutes
+        case durationDaysHours, durationHoursMinutes, durationMinutes
     }
 
     // MARK: State
@@ -526,7 +526,8 @@ final class Localization {
 
         // Durations
         .durationDaysHours: "{days}d {hours}h",
-        .durationHoursMinutes: "{hours}h {minutes}m"
+        .durationHoursMinutes: "{hours}h {minutes}m",
+        .durationMinutes: "{minutes}m"
     ]
 
     private static let chinese: [Key: String] = [
@@ -833,7 +834,8 @@ final class Localization {
 
         // Durations
         .durationDaysHours: "{days} 天 {hours} 小时",
-        .durationHoursMinutes: "{hours} 小时 {minutes} 分"
+        .durationHoursMinutes: "{hours} 小时 {minutes} 分",
+        .durationMinutes: "{minutes} 分钟"
     ]
 }
 
@@ -841,4 +843,17 @@ final class Localization {
 /// makes every user-facing string greppable as `L(.someKey)`.
 func L(_ key: Localization.Key, _ variables: [String: String] = [:]) -> String {
     Localization.shared.string(key, variables)
+}
+
+/// A localised elapsed-time label, coarsened to the two units a menu row has
+/// room for. Shared by the status menu and the dashboard so both read the same
+/// way; the minutes-only case is translated too.
+func formatDuration(_ interval: TimeInterval) -> String {
+    let total = max(0, Int(interval))
+    let days = total / 86_400
+    let hours = (total % 86_400) / 3_600
+    let minutes = (total % 3_600) / 60
+    if days > 0 { return L(.durationDaysHours, ["days": "\(days)", "hours": "\(hours)"]) }
+    if hours > 0 { return L(.durationHoursMinutes, ["hours": "\(hours)", "minutes": "\(minutes)"]) }
+    return L(.durationMinutes, ["minutes": "\(minutes)"])
 }
