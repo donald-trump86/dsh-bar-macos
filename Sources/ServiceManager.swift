@@ -90,6 +90,12 @@ final class ServiceManager {
     /// going away is not mistaken for a crash.
     private var intentionalStopInFlight = false
 
+    /// Set when a stop we asked for was refused because the post-stop probe
+    /// could not confirm the port is free. The record stays, so the next poll
+    /// may confirm the process is gone; that disappearance answers our own
+    /// request and must not be reported as a crash or auto-restarted.
+    private var unconfirmedStopPending = false
+
     /// When the last *managed* run ended without us asking. Surfaced in the UI.
     private(set) var lastUnexpectedExit: Date?
     private(set) var lastUnexpectedExitPID: Int32?
@@ -669,6 +675,11 @@ final class ServiceManager {
         // started counts as a crash.
         let ownedByUs = managedRecord?.port == port
         let wasIntentional = intentionalStopInFlight
+        // A refused stop kept the record on purpose. Once the next poll proves
+        // the process is gone, that is the outcome the user asked for, so the
+        // answer is consumed here and never reaches the crash path.
+        let wasUnconfirmedStop = unconfirmedStopPending
+        unconfirmedStopPending = false
         let lostPID = snapshot.pid ?? managedRecord?.pid
         if ownedByUs {
             clearManagedRecord()
@@ -679,7 +690,7 @@ final class ServiceManager {
         if !isStoppedIdle {
             markStopped(message: nil)
         }
-        if ownedByUs, !wasIntentional {
+        if ownedByUs, !wasIntentional, !wasUnconfirmedStop {
             handleUnexpectedExit(pid: lostPID, port: port)
         }
     }
@@ -903,6 +914,9 @@ final class ServiceManager {
                 ofItemAtPath: Self.managedRecordURL.path
             )
         }
+        // A new record is a new service: whatever a refused stop left pending
+        // belongs to the previous one and must not swallow this one's crash.
+        unconfirmedStopPending = false
         managedRecord = record
     }
 
@@ -1818,6 +1832,7 @@ final class ServiceManager {
             // proves nothing: nothing is terminated, the launched handles and
             // the managed record stay exactly as they are, and the next poll
             // decides. Only the phase and the message change.
+            unconfirmedStopPending = true
             let message = L(.restartStoppedCouldNotConfirmFree, ["port": "\(port)"])
             updateSnapshot {
                 $0.phase = .error
