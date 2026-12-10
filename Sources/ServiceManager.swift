@@ -237,6 +237,16 @@ final class ServiceManager {
         }
     }
 
+    /// Whether the snapshot already is the stopped idle state, so the tail block of `applyUnansweredProbe` has nothing to publish.
+    private var isStoppedIdle: Bool {
+        snapshot.phase == .stopped
+            && snapshot.pid == nil
+            && snapshot.startedAt == nil
+            && snapshot.message == nil
+            && snapshot.isManaged == false
+            && snapshot.port == SettingsManager.shared.port
+    }
+
     private func updateSnapshot(_ mutation: (inout ServiceSnapshot) -> Void) {
         precondition(Thread.isMainThread)
         mutation(&snapshot)
@@ -663,7 +673,12 @@ final class ServiceManager {
         if ownedByUs {
             clearManagedRecord()
         }
-        markStopped(message: nil)
+        // A service that is already stopped and idle has nothing new to say,
+        // and the poll meets an unavailable port every two seconds: publish
+        // only when the snapshot does not yet hold what this path writes.
+        if !isStoppedIdle {
+            markStopped(message: nil)
+        }
         if ownedByUs, !wasIntentional {
             handleUnexpectedExit(pid: lostPID, port: port)
         }
