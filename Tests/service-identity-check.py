@@ -34,7 +34,6 @@ members = [extract(marker) for marker in (
     "private func saveManagedRecord(",
     "private func clearManagedRecord(", "private func finishStop(",
     "func stopService(", "func stopServiceForQuit(", "private func handleUnexpectedExit(",
-    "private func terminateUnreachableProcess(",
     "private func scheduleAutoRestart(", "private func pruneAutoRestartAttempts(",
     "func cancelPendingAutoRestart(", "func acknowledgeUnexpectedExit(",
     "private func beginIntentionalStop(", "private func endIntentionalStop(",
@@ -53,6 +52,8 @@ if "    private func refuseLaunchOnUnansweredGate(" in SOURCE:
     members.append(extract("private func refuseLaunchOnUnansweredGate("))
 if "    private func runHelper(" in SOURCE:
     members.append(extract("private func runHelper("))
+if "    private func terminateUnreachableProcess(" in SOURCE:
+    members.append(extract("private func terminateUnreachableProcess("))
 constants = "\n".join(re.findall(
     r"^    (?:private static let harnessMarkers|private static let probeMissGracePeriod|private static let helper(?:Timeout|KillGrace)|static let autoRestart(?:MaxAttempts|Window|Backoff)|private var lifecycleIdle(?:Actions|DrainScheduled)).*$",
     SOURCE, re.M))
