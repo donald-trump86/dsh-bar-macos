@@ -28,7 +28,8 @@ members = [extract(marker) for marker in (
     "private struct ManagedServiceRecord", "private func preflightRestart(",
     "private func updateSnapshot(", "func performWhenLifecycleIdle(",
     "private func scheduleLifecycleIdleActions(", "func checkStatus(", "private func probe(",
-    "private func applyProbe(", "private enum PortGate", "private func managedProcessIsAlive(",
+    "private func applyProbe(", "private enum PortGate", "private enum ManagedProcessState",
+    "private func managedProcessState(", "private func managedProcessIsAlive(",
     "private func applyUnansweredProbe(",
     "private static func loadManagedRecord(",
     "private func saveManagedRecord(",
@@ -69,6 +70,11 @@ for seam, real in (("    func listenerPID(on port: Int) -> Int32? {", "    func 
     members = members.replace(seam, real)
 # Only the executable path is swapped for a fixture-controlled one, so no
 # case ever forks the host's lsof or ps.
+# A liveness check reads the start time through a seam, so a case can send it
+# to the real `ps` helper (and its deadline) without disturbing other cases.
+_liveness = "        guard let startedAt = processStartDate(pid: record.pid) else { return .unverifiable }"
+assert members.count(_liveness) == 1, "production liveness check no longer reads the start time here"
+members = members.replace(_liveness, "        guard let startedAt = livenessStart(pid: record.pid) else { return .unverifiable }")
 for literal, seam in (('runHelper(executable: "/usr/sbin/lsof"', "runHelper(executable: Self.lsofPath"),
                       ('runHelper(executable: "/bin/ps"', "runHelper(executable: Self.psPath")):
     assert members.count(literal) == 1, f"production helper no longer runs {literal}"
@@ -189,6 +195,9 @@ final class ServiceManager {
     var launchListenerPID: Int32? = nil   // nil: the stand-in child itself answers
     var launchListenerUnidentified = false
     var launchChildRunning = false
+    // When set, liveness checks run the real `ps` helper against `psPath`
+    // instead of the `observedStart` seam.
+    var livenessViaPs = false
     var detectedDshVersion: String? = "test"
     var installedVersionAfterLaunch: String?
     var installedVersionOnNextProbe: String?
@@ -231,6 +240,7 @@ final class ServiceManager {
     }
     func listenerPID(on port: Int) -> Int32? { observedPID }
     func processStartDate(pid: Int32) -> Date? { observedStart }
+    func livenessStart(pid: Int32) -> Date? { livenessViaPs ? forkedProcessStartDate(pid: pid) : observedStart }
     func findDshBinary() -> String? { "/fake/dsh" }
     func runStopScript(port: Int) -> StopResult { stopCount += 1; return stopResult }
     func runExternalStopScript(port: Int, pid: Int32) -> ExternalStopOutcome {
@@ -1051,6 +1061,23 @@ missPast(reused, .unavailable)
 expect(reused.snapshot.phase == .stopped && reused.lastUnexpectedExitPID == ownedPID,
        "reused PID kept a dead managed service marked running")
 reused.cancelPendingAutoRestart()
+
+// A record restored from disk has no `Process` object, so liveness rests on
+// `ps`. A `ps` that fails or does not answer in time has not said the process
+// is gone: the service is held as unreachable, never reported stopped.
+let psSilent = fixture()
+psSilent.launchedProcess = nil   // restored from disk
+ProbeLiveness.pids = [ownedPID]
+let exitsAtPsSilence = ServiceNotifier.shared.exits
+ServiceManager.psPath = fixtureCommand("ps-fail")
+psSilent.livenessViaPs = true
+missPast(psSilent, .unavailable)
+ServiceManager.psPath = "/unused/ps"
+expect(psSilent.snapshot.phase == .error && psSilent.snapshot.message == L(.serviceUnreachable, ["port": "3080"])
+       && psSilent.managedRecord?.pid == ownedPID && psSilent.snapshot.isManaged
+       && ServiceNotifier.shared.exits == exitsAtPsSilence && psSilent.autoRestartWorkItem == nil,
+       "a failed ps was taken as proof that the managed process is gone: \(psSilent.snapshot.phase)")
+print("PASS a ps failure past the grace period holds the service as unreachable")
 
 let gone = fixture()
 ProbeLiveness.pids = []

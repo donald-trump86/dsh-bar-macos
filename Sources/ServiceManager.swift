@@ -534,7 +534,8 @@ final class ServiceManager {
                 // A dead process is a confirmed loss whatever the port says
                 // (an exited child can leave a stale PID behind), so it falls
                 // through to the stopped path below.
-                if managedProcessIsAlive() {
+                switch managedProcessState() {
+                case .alive:
                     if let listener, let record = managedRecord, listener != record.pid {
                         // The port answers the door to someone else: say so,
                         // as for any other foreign listener, without calling
@@ -559,6 +560,14 @@ final class ServiceManager {
                     probeMissSince = Date()
                     updateSnapshot { $0.phase = .error; $0.message = L(.serviceUnreachable, ["port": "\(port)"]) }
                     return
+                case .unverifiable:
+                    // `ps` failed or did not answer, so the question is open:
+                    // the same hold as for a live process, with the record kept.
+                    probeMissSince = Date()
+                    updateSnapshot { $0.phase = .error; $0.message = L(.serviceUnreachable, ["port": "\(port)"]) }
+                    return
+                case .gone:
+                    break   // a confirmed loss: the stopped path below
                 }
             }
         } else if case .indeterminate = result {
@@ -593,18 +602,33 @@ final class ServiceManager {
         }
     }
 
-    /// Positive evidence that the *recorded* managed process is still the one
-    /// we launched: the PID resolves, and either our own `Process` object for
-    /// it reports it running or its start time still matches the record.
-    private func managedProcessIsAlive() -> Bool {
-        guard let record = managedRecord, kill(record.pid, 0) == 0 else { return false }
+    /// What could be established about the *recorded* managed process.
+    private enum ManagedProcessState {
+        /// The PID resolves and is still the process we launched.
+        case alive
+        /// The PID is gone, or belongs to a process started at another time.
+        case gone
+        /// The PID resolves but its start time could not be read (`ps` failed
+        /// or timed out), so neither answer is proven.
+        case unverifiable
+    }
+
+    private func managedProcessState() -> ManagedProcessState {
+        guard let record = managedRecord, kill(record.pid, 0) == 0 else { return .gone }
         if let launchedProcess, launchedProcess.processIdentifier == record.pid {
-            return launchedProcess.isRunning
+            return launchedProcess.isRunning ? .alive : .gone
         }
         // A record restored from disk has no `Process` object, so identity
-        // rests on the start time: a PID another process has reused fails it.
-        guard let startedAt = processStartDate(pid: record.pid) else { return false }
-        return abs(startedAt.timeIntervalSince(record.startedAt)) < 5
+        // rests on the time `ps` reports: a PID another process has reused
+        // fails it. No answer is not an answer.
+        guard let startedAt = processStartDate(pid: record.pid) else { return .unverifiable }
+        return abs(startedAt.timeIntervalSince(record.startedAt)) < 5 ? .alive : .gone
+    }
+
+    /// Positive evidence that the *recorded* managed process is still the one
+    /// we launched (see `managedProcessState`).
+    private func managedProcessIsAlive() -> Bool {
+        managedProcessState() == .alive
     }
 
     /// What one `connect()` to the port proved.
