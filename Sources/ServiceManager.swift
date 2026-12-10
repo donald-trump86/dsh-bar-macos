@@ -1821,6 +1821,19 @@ final class ServiceManager {
                 $0.message = message
             }
             completion(false, message)
+        case (_, .indeterminate):
+            // The script claims it stopped the service, but the post-stop probe
+            // could not answer whether the port is free. A refusal is the only
+            // verdict that may release the port, so an unanswered question
+            // proves nothing: nothing is terminated, the launched handles and
+            // the managed record stay exactly as they are, and the next poll
+            // decides. Only the phase and the message change.
+            let message = L(.restartStoppedCouldNotConfirmFree, ["port": "\(port)"])
+            updateSnapshot {
+                $0.phase = .error
+                $0.message = message
+            }
+            completion(false, message)
         default:
             // The stop script only kills the recorded PID when it is still the
             // listener. An unreachable process (`serviceUnreachable`) is not
