@@ -31,6 +31,7 @@ members = [extract(marker) for marker in (
     "private func applyProbe(", "private enum PortGate", "private enum ManagedProcessState",
     "private func managedProcessState(", "private func managedProcessIsAlive(",
     "private func applyUnansweredProbe(",
+    "func addStatusObserver(",
     "private static func loadManagedRecord(",
     "private func saveManagedRecord(",
     "private func clearManagedRecord(", "private func finishStop(",
@@ -57,6 +58,8 @@ if "    private func terminateUnreachableProcess(" in SOURCE:
     members.append(extract("private func terminateUnreachableProcess("))
 if "    private func markStopped(" in SOURCE:
     members.append(extract("private func markStopped("))
+if "    private var isStoppedIdle:" in SOURCE:
+    members.append(extract("private var isStoppedIdle:"))
 constants = "\n".join(re.findall(
     r"^    (?:private static let harnessMarkers|private static let probeMissGracePeriod|private static let helper(?:Timeout|KillGrace)|static let autoRestart(?:MaxAttempts|Window|Backoff)|private var lifecycleIdle(?:Actions|DrainScheduled)).*$",
     SOURCE, re.M))
@@ -1718,6 +1721,90 @@ for managed in [true, false] {
     SettingsManager.shared.port = 3080
 }
 print("PASS a restart onto a port that cannot be confirmed free is refused and leaves the service alone")
+
+// A service that is already stopped and idle has nothing left to say: the
+// snapshot already holds every value the stopped path writes. The poll still
+// meets an unavailable port every two seconds, and each of those misses used
+// to publish the same snapshot again and wake every observer. The callback
+// `addStatusObserver` makes on registration is the baseline, and the only one
+// this observer may ever receive.
+let idle = ServiceManager()
+idle.snapshot = .init(phase: .stopped, port: 3080, pid: nil, startedAt: nil,
+                      dshPath: nil, dshVersion: nil, message: nil, isManaged: false)
+var idlePublishes = 0
+_ = idle.addStatusObserver { _ in idlePublishes += 1 }
+for _ in 0..<3 {
+    idle.applyProbe(.unavailable, port: 3080)
+}
+expect(idlePublishes == 1,
+       "a stopped idle service republished its snapshot to every observer: \(idlePublishes) callbacks")
+expect(idle.snapshot.phase == .stopped && idle.snapshot.pid == nil
+       && idle.snapshot.startedAt == nil && idle.snapshot.message == nil
+       && !idle.snapshot.isManaged && idle.snapshot.port == 3080
+       && idle.probeMissSince == nil && idle.lastUnexpectedExit == nil
+       && idle.autoRestartWorkItem == nil,
+       "a stopped idle service drifted, or was read as a crash, while it published nothing")
+print("PASS a stopped idle service publishes nothing when its port keeps answering unavailable")
+
+// Idle is judged on what the stopped path writes, the configured port
+// included: a stopped snapshot that still names another port has something to
+// say, and says it once.
+SettingsManager.shared.port = 3081
+idle.applyProbe(.unavailable, port: 3080)
+expect(idlePublishes == 2 && idle.snapshot.port == 3081,
+       "a stopped snapshot naming another port was left unpublished: \(idlePublishes) callbacks")
+SettingsManager.shared.port = 3080
+idle.applyProbe(.unavailable, port: 3080)
+expect(idlePublishes == 3 && idle.snapshot.port == 3080,
+       "a stopped snapshot was not brought back to the configured port: \(idlePublishes) callbacks")
+idle.applyProbe(.unavailable, port: 3080)
+expect(idlePublishes == 3,
+       "a stopped idle service republished after its port was corrected: \(idlePublishes) callbacks")
+
+// The other side of the same condition: a service that is not idle still
+// publishes. A running managed service whose recorded process is gone, and
+// whose port keeps answering unavailable past the grace period, is published
+// as stopped and then as the unexpected exit it is.
+let busy = fixture()
+ProbeLiveness.pids = []   // the recorded process has really exited
+var busyPublishes = 0
+_ = busy.addStatusObserver { _ in busyPublishes += 1 }
+busy.applyProbe(.unavailable, port: 3080)
+expect(busyPublishes == 1, "a first miss inside the grace period published a status change")
+busy.probeMissSince = Date().addingTimeInterval(-7)
+busy.applyProbe(.unavailable, port: 3080)
+expect(busy.snapshot.phase == .stopped && busyPublishes == 3,
+       "a confirmed loss of a running service stopped publishing: \(busyPublishes) callbacks")
+busy.cancelPendingAutoRestart()
+print("PASS a running service that is confirmed lost still publishes stopped and its exit")
+
+// Only the publish is conditional. A stopped snapshot can still carry the
+// record and the authenticated URL of a service that was ours: the unanswered
+// probe drops both and reports the exit exactly as before, and the next miss
+// publishes the cleared crash message before the service goes quiet.
+let stale = fixture()
+stale.snapshot = .init(phase: .stopped, port: 3080, pid: nil, startedAt: nil,
+                       dshPath: nil, dshVersion: nil, message: nil, isManaged: false)
+ProbeLiveness.pids = []
+let exitsAtStale = ServiceNotifier.shared.exits
+var stalePublishes = 0
+_ = stale.addStatusObserver { _ in stalePublishes += 1 }
+stale.applyProbe(.unavailable, port: 3080)
+expect(stalePublishes == 2 && stale.lastUnexpectedExitPID == ownedPID
+       && ServiceNotifier.shared.exits == exitsAtStale + 1 && stale.autoRestartWorkItem != nil,
+       "a stopped service that still had our record did not report the exit: \(stalePublishes) callbacks")
+cleared(stale)
+stale.applyProbe(.unavailable, port: 3080)
+expect(stalePublishes == 3 && stale.snapshot.message == nil
+       && stale.lastUnexpectedExitPID == ownedPID
+       && ServiceNotifier.shared.exits == exitsAtStale + 1,
+       "the miss after an exit report did not publish the cleared message: \(stalePublishes) callbacks")
+stale.applyProbe(.unavailable, port: 3080)
+expect(stalePublishes == 3,
+       "a stopped idle service published again once its message was cleared: \(stalePublishes) callbacks")
+stale.cancelPendingAutoRestart()
+ProbeLiveness.pids = []
+print("PASS a stopped service that still held our record is cleared and reported as before")
 '''
 program = (header + "enum Key: String { case " + ", ".join(keys) + " }\n"
            # `L` still answers the bare key, so every existing case is unchanged;
