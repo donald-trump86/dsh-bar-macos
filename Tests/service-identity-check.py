@@ -758,6 +758,39 @@ recovered.cancelPendingAutoRestart()
 ProbeLiveness.pids = pidsBefore
 print("PASS a service that recovers from a refused stop reports its own crash again")
 
+// Only an answer that is *ours* can end a refused stop. `lsof` naming nobody
+// while the recorded process is gone means some other harness is answering the
+// port: that says nothing about the service the user asked to stop, so the
+// refusal has to stay pending. When that listener dies afterwards, the
+// disappearance still answers our own request — never a crash, never a restart.
+let foreignAnswer = fixture()
+foreignAnswer.finishStop(result: .stopped, probe: .indeterminate(pid: nil), port: 3080) { success, _ in
+    expect(!success, "a stop whose post-stop probe could not answer was reported as a clean stop")
+}
+foreignAnswer.observedPID = nil     // `lsof` names nobody
+ProbeLiveness.pids = []            // and the recorded process is gone
+ProbeTransport.body = "dsh web"    // while another harness answers the port
+poll(foreignAnswer, expectedHealthy: true)
+expect(foreignAnswer.snapshot.phase == .running && !foreignAnswer.snapshot.isManaged,
+       "a harness answer over a dead recorded process claimed the managed service")
+retained(foreignAnswer)
+// That listener dies later; the service the user asked to stop is already gone.
+ProbeTransport.body = nil
+foreignAnswer.gate = .closed
+foreignAnswer.probeMissSince = Date().addingTimeInterval(-7)
+let exitsBeforeForeignDeath = ServiceNotifier.shared.exits
+poll(foreignAnswer, expectedHealthy: false)
+expect(foreignAnswer.lastUnexpectedExit == nil && foreignAnswer.lastUnexpectedExitPID == nil
+       && ServiceNotifier.shared.exits == exitsBeforeForeignDeath
+       && foreignAnswer.autoRestartWorkItem == nil && foreignAnswer.autoRestartAttempts.isEmpty,
+       "a refused stop answered by someone else's harness was reclassified as a crash")
+expect(foreignAnswer.snapshot.phase == .stopped && !foreignAnswer.snapshot.isManaged
+       && foreignAnswer.snapshot.message == nil,
+       "the disappearance after someone else's answer was not published as a plain stopped state")
+cleared(foreignAnswer)
+ProbeLiveness.pids = pidsBefore
+print("PASS a refused stop answered by someone else's harness is not reported as a crash")
+
 func startOccupied(_ manager: ServiceManager) {
     var callbacks: [Bool] = []
     manager.startService { success, message in
