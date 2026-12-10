@@ -506,6 +506,23 @@ for missingPID in [false, true] {
 }
 print("PASS inconclusive PID/start retains identity without granting management/control")
 
+// The harness answered but `lsof` named nobody — it timed out, or it lost the
+// race with the listener. That silence is not a different listener: the record
+// and the process still agree, so the poll must keep the service managed
+// instead of calling our own Web external and refusing Stop and Restart.
+let silentListener = fixture()
+silentListener.observedPID = nil
+ProbeLiveness.pids = [ownedPID]   // the recorded process still resolves, so liveness agrees
+ProbeTransport.body = "dsh web"
+poll(silentListener, expectedHealthy: true)
+retained(silentListener)
+expect(silentListener.snapshot.phase == .running && silentListener.snapshot.isManaged,
+       "an unknown listener over an agreeing record and process dropped management: \(silentListener.snapshot.phase) isManaged=\(silentListener.snapshot.isManaged)")
+expect(silentListener.snapshot.message != L(.externalService),
+       "an unknown listener over an agreeing record was reported as external: \(String(describing: silentListener.snapshot.message))")
+ProbeLiveness.pids = []
+print("PASS a harness answer with no listener PID keeps an agreeing record managed")
+
 for missingPID in [false, true] {
     let uncertainExit = fixture()
     uncertainExit.observedPID = missingPID ? nil : ownedPID
