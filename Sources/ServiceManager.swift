@@ -1684,6 +1684,27 @@ final class ServiceManager {
             }
             completion(false, message)
         case (.foreign, _), (_, .foreign):
+            if case .none = result, managedProcessIsAlive() {
+                // The script found no listener to kill and something still
+                // answers the port, but the recorded process is alive and not
+                // listening (`serviceUnreachable`): end it by identity before
+                // deciding anything from the probe.
+                terminateUnreachableProcess()
+                launchedProcess = nil
+                launchedLogWriter = nil
+                authenticatedURL = nil
+                clearManagedRecord()
+                updateSnapshot {
+                    $0.phase = .stopped
+                    $0.port = SettingsManager.shared.port
+                    $0.pid = nil
+                    $0.startedAt = nil
+                    $0.message = nil
+                    $0.isManaged = false
+                }
+                completion(true, nil)
+                return
+            }
             if case .foreign = probe {
                 // A failed HTTP probe is not proof that the owned process left.
                 applyProbe(probe, port: port)
@@ -1708,6 +1729,11 @@ final class ServiceManager {
             }
             completion(false, message)
         default:
+            // The stop script only kills the recorded PID when it is still the
+            // listener. An unreachable process (`serviceUnreachable`) is not
+            // listening, so the script answers NONE and leaves it alive: end
+            // it by identity here, the way a failed launch is cleaned up.
+            terminateUnreachableProcess()
             launchedProcess = nil
             launchedLogWriter = nil
             authenticatedURL = nil
@@ -1723,6 +1749,23 @@ final class ServiceManager {
                 $0.isManaged = false
             }
             completion(true, nil)
+        }
+    }
+
+    /// Ends a managed process that outlived its port. It is ours (`Process`
+    /// object or matching start time), so it is signalled directly; a process
+    /// whose identity no longer matches is left alone. Runs on the main queue
+    /// after `runStopScript`, which never blocks longer than its own deadline.
+    private func terminateUnreachableProcess() {
+        guard managedProcessIsAlive(), let pid = managedRecord?.pid else { return }
+        if let launchedProcess, launchedProcess.processIdentifier == pid {
+            Self.terminateFailedLaunch(launchedProcess)
+        } else if kill(pid, SIGKILL) == 0 {
+            // A record restored from disk has no `Process` object to wait on.
+            let deadline = ProcessInfo.processInfo.systemUptime + Self.helperKillGrace
+            while kill(pid, 0) == 0, ProcessInfo.processInfo.systemUptime < deadline {
+                Thread.sleep(forTimeInterval: 0.02)
+            }
         }
     }
 

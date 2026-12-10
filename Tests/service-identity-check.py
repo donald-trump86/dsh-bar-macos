@@ -34,6 +34,7 @@ members = [extract(marker) for marker in (
     "private func saveManagedRecord(",
     "private func clearManagedRecord(", "private func finishStop(",
     "func stopService(", "func stopServiceForQuit(", "private func handleUnexpectedExit(",
+    "private func terminateUnreachableProcess(",
     "private func scheduleAutoRestart(", "private func pruneAutoRestartAttempts(",
     "func cancelPendingAutoRestart(", "func acknowledgeUnexpectedExit(",
     "private func beginIntentionalStop(", "private func endIntentionalStop(",
@@ -138,6 +139,18 @@ final class ProbeTransport: URLProtocol {
 final class RunningStandInProcess: Process, @unchecked Sendable {
     override var isRunning: Bool { true }
     override var processIdentifier: Int32 { 0 }
+}
+// Our launched child that outlived its port. Its PID is the recorded one, so
+// production identity checks read it as alive; `terminate()` makes it read as
+// exited and the test observes the end through that, not through a signal.
+final class UnreachableChildProcess: Process, @unchecked Sendable {
+    let pid: Int32
+    var alive = true
+    init(pid: Int32) { self.pid = pid; super.init() }
+    override var isRunning: Bool { alive }
+    override var processIdentifier: Int32 { pid }
+    override func terminate() { alive = false; stopped += 1 }
+    var stopped = 0
 }
 final class LogWriterProcess {
     var authenticatedURL: URL? = nil
@@ -249,7 +262,15 @@ final class ServiceManager {
     }
     static var failedLaunchCleanups = 0
     static func terminateFailedLaunch(_ process: Process) {
-        // The stand-in child is never run, so cleanup must never signal anything.
+        // A launch stand-in is never run, so its cleanup must never signal
+        // anything. The unreachable child is the one stand-in that reads as
+        // alive: ending it is the code under test, and `terminate()` only
+        // flips its own flag.
+        if process is UnreachableChildProcess {
+            process.terminate()
+            failedLaunchCleanups += 1
+            return
+        }
         expect(!process.isRunning, "test cleanup was asked to terminate a running process")
         failedLaunchCleanups += 1
     }
@@ -1141,6 +1162,8 @@ ProbeLiveness.pids = []
 // quitting must still stop it rather than leave it running.
 let quitUnreachable = fixture()
 ProbeLiveness.pids = [ownedPID]
+let unreachableChild = UnreachableChildProcess(pid: ownedPID)
+quitUnreachable.launchedProcess = unreachableChild
 quitUnreachable.applyProbe(.unavailable, port: 3080)
 quitUnreachable.probeMissSince = Date().addingTimeInterval(-7)
 quitUnreachable.applyProbe(.unavailable, port: 3080)
@@ -1149,9 +1172,18 @@ var quitAnswers: [(Bool, String?)] = []
 quitUnreachable.stopServiceForQuit { quitAnswers.append(($0, $1)) }
 pump(until: { !quitAnswers.isEmpty })
 expect(quitUnreachable.stopCount == 1, "Quit and Stop left an unreachable managed process running")
+// The stop script only kills a listener. An unreachable process is none, so
+// it survives the script; the stop must then end it by identity, and nothing
+// of it may be left to manage once the stop reports success.
+// The stand-in child ends through `terminate()`, which is the identity-based
+// path the production code takes for a process it launched.
+expect(unreachableChild.stopped == 1 && !unreachableChild.isRunning,
+       "Quit and Stop reported success while the unreachable process was still alive")
+expect(quitUnreachable.snapshot.phase == .stopped && !quitUnreachable.snapshot.isManaged
+       && quitUnreachable.managedRecord == nil && quitUnreachable.launchedProcess == nil,
+       "Quit and Stop left an unreachable service still managed: \(quitUnreachable.snapshot.phase)")
 quitUnreachable.cancelPendingAutoRestart()
-ProbeLiveness.pids = []
-print("PASS quitting still stops an unreachable managed service")
+print("PASS quitting stops an unreachable managed service by identity when it is not listening")
 
 // A Start or Restart that waits on a port gate which cannot answer must not
 // leave the app in a busy phase: the poll applies no probe while busy, so
