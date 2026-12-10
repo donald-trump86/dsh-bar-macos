@@ -488,7 +488,14 @@ final class ServiceManager {
     /// Health and ownership are independent: keep a previously verified record
     /// through inconclusive observations, but only claim management on a match.
     private func matchesManagedIdentity(pid: Int32?, startedAt: Date?, port: Int) -> Bool {
-        guard let record = managedRecord, record.port == port, let pid else { return false }
+        guard let record = managedRecord, record.port == port else { return false }
+        // An unknown listener is not a different listener. `lsof` answers
+        // nothing when it times out or loses the race with the listener, and
+        // that silence used to make our own Web look external for a poll,
+        // refusing Stop and Restart. The record and the process still agree,
+        // so they carry the claim; a known PID or start time that differs is
+        // still conclusive and clears it below.
+        guard let pid else { return managedProcessIsAlive() }
         if record.pid != pid || startedAt.map({ abs($0.timeIntervalSince(record.startedAt)) >= 5 }) == true {
             clearManagedRecord()
             authenticatedURL = nil
