@@ -506,22 +506,50 @@ for missingPID in [false, true] {
 }
 print("PASS inconclusive PID/start retains identity without granting management/control")
 
-// The harness answered but `lsof` named nobody — it timed out, or it lost the
-// race with the listener. That silence is not a different listener: the record
-// and the process still agree, so the poll must keep the service managed
-// instead of calling our own Web external and refusing Stop and Restart.
+// The harness answered but `lsof` named nobody: an unknown listener over an
+// agreeing record and process must stay managed.
 let silentListener = fixture()
 silentListener.observedPID = nil
 ProbeLiveness.pids = [ownedPID]   // the recorded process still resolves, so liveness agrees
 ProbeTransport.body = "dsh web"
+ServiceManager.mainThreadLiveness = 0
 poll(silentListener, expectedHealthy: true)
 retained(silentListener)
 expect(silentListener.snapshot.phase == .running && silentListener.snapshot.isManaged,
        "an unknown listener over an agreeing record and process dropped management: \(silentListener.snapshot.phase) isManaged=\(silentListener.snapshot.isManaged)")
 expect(silentListener.snapshot.message != L(.externalService),
        "an unknown listener over an agreeing record was reported as external: \(String(describing: silentListener.snapshot.message))")
+// The claim rests on the recorded process, so the snapshot keeps that PID:
+// `openBrowser` matches the record against the snapshot before trusting the
+// authenticated URL.
+expect(silentListener.snapshot.pid == ownedPID,
+       "an unknown listener over an agreeing record dropped the PID the claim rests on: \(String(describing: silentListener.snapshot.pid))")
+// A restored record is checked through `ps`, which can hang for the helper
+// deadline; the poll already read that answer on its own queue.
+expect(ServiceManager.mainThreadLiveness == 0,
+       "an unknown listener over a restored record checked liveness on the main thread \(ServiceManager.mainThreadLiveness) time(s)")
 ProbeLiveness.pids = []
 print("PASS a harness answer with no listener PID keeps an agreeing record managed")
+
+// The other half of the rule: nobody was named and the recorded process is
+// gone, so the claim has nothing to rest on. `guard let pid else { return true }`
+// would pass the whole suite without this.
+let deadListener = fixture()
+deadListener.observedPID = nil
+ProbeLiveness.pids = []   // the recorded process is gone
+ProbeTransport.body = "dsh web"
+ServiceManager.mainThreadLiveness = 0
+poll(deadListener, expectedHealthy: true)
+retained(deadListener)
+expect(deadListener.snapshot.phase == .running && !deadListener.snapshot.isManaged,
+       "an unknown listener over a dead recorded process claimed management")
+expect(deadListener.snapshot.message == L(.externalService),
+       "an unknown listener over a dead recorded process was not reported as external: \(String(describing: deadListener.snapshot.message))")
+expect(deadListener.snapshot.pid == nil,
+       "an unknown listener over a dead recorded process reported a PID it never observed: \(String(describing: deadListener.snapshot.pid))")
+expect(ServiceManager.mainThreadLiveness == 0,
+       "an unknown listener over a dead recorded process checked liveness on the main thread \(ServiceManager.mainThreadLiveness) time(s)")
+print("PASS a harness answer with no listener PID over a dead process stays external")
 
 for missingPID in [false, true] {
     let uncertainExit = fixture()
