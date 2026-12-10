@@ -182,6 +182,7 @@ final class ServiceManager {
     var authenticatedURL: URL?
     var managedRecord: ManagedServiceRecord?
     var intentionalStopInFlight = false
+    var unconfirmedStopPending = false
     var lastUnexpectedExit: Date?
     var lastUnexpectedExitPID: Int32?
     var recoverySuspended = false
@@ -672,6 +673,57 @@ expect(unconfirmed.snapshot.isManaged,
        "an unconfirmed stop stopped claiming a service it still owns")
 ProbeLiveness.pids = pidsBefore
 print("PASS a stop whose post-stop probe cannot answer keeps the managed service and reports the unconfirmed port")
+
+// The refused stop was the user's own request, and the poll that finally
+// answers it must not turn that answer into a crash: once the recorded process
+// is confirmed gone the service is published as stopped, but nothing is
+// notified and no automatic restart is queued for a service the user asked to
+// stop. The refusal keeps the record, so before the fix the next poll past the
+// grace period reclassified the disappearance as an unexpected exit.
+let exitsBeforeVerdict = ServiceNotifier.shared.exits
+ProbeLiveness.pids = []                                      // the recorded process is really gone
+unconfirmed.probeMissSince = Date().addingTimeInterval(-7)   // past the grace period
+poll(unconfirmed, expectedHealthy: false)
+expect(unconfirmed.lastUnexpectedExit == nil && unconfirmed.lastUnexpectedExitPID == nil
+       && ServiceNotifier.shared.exits == exitsBeforeVerdict
+       && unconfirmed.autoRestartWorkItem == nil && unconfirmed.autoRestartAttempts.isEmpty,
+       "a refused stop was reclassified as a crash and queued for automatic recovery")
+expect(unconfirmed.snapshot.phase == .stopped && !unconfirmed.snapshot.isManaged
+       && unconfirmed.snapshot.message == nil,
+       "the disappearance that answers a refused stop was not published as a plain stopped state")
+cleared(unconfirmed)
+print("PASS a refused stop whose process is then confirmed gone is not reported as a crash")
+
+// The expectation covers the refused stop only: a service started after it is
+// a new one, and losing that one is a crash again — whichever way the port
+// answers.
+for gate in [ServiceManager.PortGate.inconclusive, .closed] {
+    let afterRefusal = fixture()
+    afterRefusal.finishStop(result: .stopped, probe: .indeterminate(pid: nil), port: 3080) { success, _ in
+        expect(!success, "a stop whose post-stop probe could not answer was reported as a clean stop")
+    }
+    var relaunched = ServiceManager.ManagedServiceRecord(pid: 4321, port: 3080,
+        startedAt: ownedStart, executablePath: "/fake/dsh")
+    relaunched.dshVersion = versionA
+    afterRefusal.saveManagedRecord(relaunched)
+    afterRefusal.snapshot = .init(phase: .running, port: 3080, pid: 4321,
+        startedAt: ownedStart, dshPath: "/fake/dsh", dshVersion: versionA,
+        message: nil, isManaged: true)
+    afterRefusal.snapshot.runningDshVersion = versionA
+    afterRefusal.gate = gate
+    afterRefusal.observedPID = nil
+    ProbeLiveness.pids = []
+    afterRefusal.probeMissSince = Date().addingTimeInterval(-7)
+    let exitsBeforeLoss = ServiceNotifier.shared.exits
+    poll(afterRefusal, expectedHealthy: false)
+    expect(afterRefusal.lastUnexpectedExitPID == 4321
+           && ServiceNotifier.shared.exits == exitsBeforeLoss + 1
+           && afterRefusal.autoRestartWorkItem != nil,
+           "a service started after a refused stop lost its crash report")
+    afterRefusal.cancelPendingAutoRestart()
+}
+ProbeLiveness.pids = pidsBefore
+print("PASS a service started after a refused stop still reports its own exit")
 
 func startOccupied(_ manager: ServiceManager) {
     var callbacks: [Bool] = []
