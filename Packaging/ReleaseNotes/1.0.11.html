@@ -1,0 +1,5 @@
+<h3>What's changed</h3>
+<ul>
+<li>Stopping and restarting an externally started DeepSeek Harness service now recognises the dsh 0.3 login and device-pairing page, instead of refusing with "does not answer as DeepSeek Harness" (issue #4).</li>
+<li>The external-stop check now reuses the same HTTP markers as status polling instead of keeping a separate copy, and reads up to 64 KB of the response (up from 4 KB) so <code>&lt;dsh-device-pairing&gt;</code> is no longer truncated past the inline stylesheet.</li>
+</ul>
