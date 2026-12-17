@@ -404,7 +404,7 @@ final class ServiceManager {
 
     // dsh >= 0.2.3 serves a login page at "/" that carries none of the first
     // three markers; its <title> and custom element identify it instead.
-    // `probe` lowercases the body before matching, so keep these lowercase.
+    // `probe` and `externalStopScript` lowercase the body, so keep these lowercase.
     private static let harnessMarkers = ["dsh web", "__dsh_boot__", "deepseek harness", "connect to this host", "<dsh-device-pairing"]
 
     func checkStatus(completion: ((Bool) -> Void)? = nil) {
@@ -1462,7 +1462,7 @@ final class ServiceManager {
             "dsh-stop-external",
             "\(port)",
             "\(pid)"
-        ]
+        ] + Self.harnessMarkers
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
@@ -1982,16 +1982,21 @@ final class ServiceManager {
     }
 
     is_harness_http() {
-      body=$(curl -s --max-time 2 "http://127.0.0.1:$PORT/" 2>/dev/null | head -c 4096 | tr 'A-Z' 'a-z')
-      case "$body" in
-        *"dsh web"*|*"__dsh_boot__"*|*"deepseek harness"*) return 0 ;;
-        *) return 1 ;;
-      esac
+      # dsh 0.3's pairing tag sits past 4 KB of inline CSS; markers come from harnessMarkers.
+      body=$(curl -s --max-time 2 "http://127.0.0.1:$PORT/" 2>/dev/null | head -c 65536 | LC_ALL=C tr 'A-Z' 'a-z')
+      for marker in "$@"; do
+        [ -n "$marker" ] || continue
+        case "$body" in
+          *"$marker"*) return 0 ;;
+        esac
+      done
+      return 1
     }
 
     case "$PID" in
       ''|*[!0-9]*) echo "NO-PID"; exit 9 ;;
     esac
+    shift 2
     alive "$PID" || { echo "NONE"; exit 4; }
 
     owner=$(ps -p "$PID" -o user= 2>/dev/null | tr -d ' ')
@@ -2008,7 +2013,7 @@ final class ServiceManager {
     count=$(echo "$listeners" | wc -l | tr -d ' ')
     [ "$count" = "1" ] || { echo "MULTIPLE-LISTENERS"; exit 10; }
 
-    is_harness_http || { echo "NOT-HARNESS"; exit 11; }
+    is_harness_http "$@" || { echo "NOT-HARNESS"; exit 11; }
 
     kill "$PID" 2>/dev/null || true
     i=0

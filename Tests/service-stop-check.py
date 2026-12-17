@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Exercise the extracted managed-stop script without touching real services.
+"""Exercise the extracted stop scripts without touching real services.
 
 All process observations, signals, sleeps, clock reads and PID-file removals
 are shell-function mocks. Only temporary fixture files are read; even a
 successful stop records removal rather than deleting its fixture PID file.
 """
+import ast
 import os
 from pathlib import Path
 import re
@@ -20,6 +21,17 @@ MATCH = re.search(r'^    private static let stopScript = """\n(.*?)\n    """',
 assert MATCH, "Missing production managed-stop script"
 SCRIPT = textwrap.dedent(MATCH.group(1))
 assert "\\" not in SCRIPT, "Update extraction for Swift string escapes before running"
+
+EXT_MATCH = re.search(r'^    private static let externalStopScript = """\n(.*?)\n    """',
+                      SOURCE, re.MULTILINE | re.DOTALL)
+assert EXT_MATCH, "Missing production external-stop script"
+EXT_SCRIPT = textwrap.dedent(EXT_MATCH.group(1))
+assert "\\" not in EXT_SCRIPT, "Update extraction for Swift string escapes before running"
+
+MARKERS_MATCH = re.search(r'^    private static let harnessMarkers = (\[.*\])$',
+                          SOURCE, re.MULTILINE)
+assert MARKERS_MATCH, "Missing production harnessMarkers"
+HARNESS_MARKERS = ast.literal_eval(MARKERS_MATCH.group(1))
 
 # No mock delegates to a system command. In particular, kill and rm only
 # journal requests, and simulated process liveness lives in this shell.
@@ -175,6 +187,92 @@ class ManagedStopChecks(unittest.TestCase):
         calls = self.assert_stopped("01:02", 62, keep_alive=True)
         self.assertEqual(calls.count("sleep 0.15"), 20)
         self.assertEqual(calls.count("sleep 0.3"), 1)
+
+
+EXT_MOCKS = r'''
+alive=1
+kill() {
+  printf 'kill %s\n' "$*" >> "$FIXTURE_JOURNAL"
+  [ "$*" = "$FIXTURE_PID" ] || return 90
+  alive=0
+}
+ps() {
+  case "$*" in
+    "-p $FIXTURE_PID -o stat=") [ "$alive" = 1 ] && printf 'S\n' ;;
+    "-p $FIXTURE_PID -o user=") printf 'fixture-user\n' ;;
+    *) return 91 ;;
+  esac
+}
+id() {
+  [ "$*" = "-un" ] || return 92
+  printf 'fixture-user\n'
+}
+lsof() {
+  [ "$*" = "-ti :$FIXTURE_PORT -sTCP:LISTEN" ] || return 93
+  printf '%s\n' "$FIXTURE_PID"
+}
+curl() {
+  [ "$*" = "-s --max-time 2 http://127.0.0.1:$FIXTURE_PORT/" ] || return 94
+  cat "$FIXTURE_BODY"
+}
+sleep() { :; }
+'''
+
+
+class ExternalStopChecks(unittest.TestCase):
+    def run_external(self, body, markers=HARNESS_MARKERS):
+        with tempfile.TemporaryDirectory(prefix="dshbar-extstop-") as directory:
+            root = Path(directory)
+            body_file = root / "body"
+            body_file.write_bytes(body if isinstance(body, bytes) else body.encode())
+            journal = root / "calls"
+            journal.write_text("")
+            env = dict(os.environ,
+                       HOME=str(root), BASH_ENV="/dev/null", ENV="/dev/null",
+                       FIXTURE_PID="424242", FIXTURE_PORT="3080",
+                       FIXTURE_BODY=str(body_file), FIXTURE_JOURNAL=str(journal))
+            result = subprocess.run(
+                ["/bin/bash", "--noprofile", "--norc", "-s", "--",
+                 "3080", "424242", *markers], input=EXT_MOCKS + "\n" + EXT_SCRIPT,
+                text=True, capture_output=True, env=env, cwd=root, timeout=5)
+            return result, journal.read_text().splitlines()
+
+    def test_runner_forwards_harness_markers(self):
+        match = re.search(
+            r'private func runExternalStopScript\(.*?\n    \}', SOURCE, re.DOTALL)
+        self.assertIsNotNone(match)
+        self.assertIn("] + Self.harnessMarkers", match.group(0))
+
+    def test_matches_every_harness_marker_case_insensitively(self):
+        for marker in HARNESS_MARKERS:
+            with self.subTest(marker=marker):
+                result, calls = self.run_external(f"<html>{marker.upper()}</html>")
+                self.assertEqual((result.returncode, result.stdout.strip()), (0, "STOPPED"),
+                                 result.stderr)
+                self.assertEqual(calls, ["kill 424242"])
+
+    def test_matches_pairing_marker_past_4kb_and_survives_split_utf8_cap(self):
+        # Pad past the old 4 KB limit and append UTF-8 past 64 KB so head -c cuts mid-codepoint.
+        body = (b" " * 5001) + b"<dsh-device-pairing></dsh-device-pairing>" + ("中".encode() * 25000)
+        result, calls = self.run_external(body)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "STOPPED"),
+                         result.stderr)
+        self.assertEqual(calls, ["kill 424242"])
+
+    def test_refuses_foreign_empty_past_cap_and_missing_markers(self):
+        cases = (
+            ("foreign", "<title>nginx</title>", HARNESS_MARKERS),
+            ("empty", "", HARNESS_MARKERS),
+            ("past-64kb", (" " * 66000) + "<dsh-device-pairing>", HARNESS_MARKERS),
+            ("no-markers", "dsh web", ()),
+            ("empty-marker", "<title>nginx</title>", ("",)),
+        )
+        for name, body, markers in cases:
+            with self.subTest(name=name):
+                result, calls = self.run_external(body, markers)
+                self.assertEqual((result.returncode, result.stdout.strip()), (11, "NOT-HARNESS"),
+                                 result.stderr)
+                self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":
