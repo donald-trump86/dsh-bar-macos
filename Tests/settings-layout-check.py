@@ -285,8 +285,30 @@ panel.didChangeBrowser()
 expect(SettingsManager.shared.preferredBrowserBundleIdentifier == nil,
        "choosing the system default must clear the preference, not store an empty name")
 SettingsManager.shared.preferredBrowserBundleIdentifier = nil
+// A failed registry probe turns the row's action button into Retry; clicking
+// it runs a fresh probe and restores the channel picker.
+model.fetchCalls = 0
+model.fetchTagsResults = [.failure(.timedOut), .success(["next": "2.0.0"])]
+model.installActivity = nil
+panel.tagProbeState = .failed(.timedOut)
+panel.refreshTagRow()
+expect(panel.tagInfoLabel.stringValue == L(.tagProbeTimedOut),
+       "timed-out probe reason not shown in the real row")
+expect(panel.tagInstallButton.title == L(.retry) && panel.tagInstallButton.isEnabled,
+       "failed probe did not turn the action button into Retry")
+expect(!panel.tagPopup.isEnabled, "channel picker enabled after a failed probe")
+panel.tagInstallButton.performClick(nil)
+expect(model.fetchCalls == 1, "Retry did not start a fresh probe")
+expect(panel.tagInstallButton.title == L(.retry) && panel.tagInstallButton.isEnabled,
+       "a retry that times out again must still offer Retry")
+panel.tagInstallButton.performClick(nil)
+expect(model.fetchCalls == 2, "a second Retry did not probe again")
+expect(panel.tagPopup.isEnabled && panel.tagPopup.numberOfItems == 1,
+       "Retry did not restore the channel picker")
+expect(panel.tagInstallButton.title == L(.installEllipsis),
+       "successful Retry left a stale button title")
 expect(!window.isVisible, "fixture made dashboard visible")
-print("PASS settings layout: actual complete dashboard, 540/580 widths, English/Chinese, light/dark, idle/download/unknown/install/cancel, language rebuild, service version provenance, reusable diagnostics window at minimum width; 28 PNGs at \(output.path)")
+print("PASS settings layout: actual complete dashboard, 540/580 widths, English/Chinese, light/dark, idle/download/unknown/install/cancel, language rebuild, service version provenance, failed-probe Retry, reusable diagnostics window at minimum width; 28 PNGs at \(output.path)")
 '''
 
 fixture.compile_run(checks, full_dashboard=True,

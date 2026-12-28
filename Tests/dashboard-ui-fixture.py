@@ -41,11 +41,16 @@ final class DshVersionController {
     var isInstalling: Bool { installActivity != nil }
     var cancelCalls = 0
     var installCalls = 0
+    var fetchCalls = 0
+    var fetchTagsResults: [Result<[String: String], ProbeFailure>] = []
     func cancelInstall() { cancelCalls += 1; installActivity?.phase = .cancelling }
     static func validTag(_ tag: String) -> Bool { true }
     static func installCommand(forTag tag: String) -> String? { "inert fixture" }
     func fetchTags(completion: @escaping (Result<[String: String], ProbeFailure>) -> Void) {
-        completion(.success(["latest": "1.0.0", "next": "2.0.0"]))
+        fetchCalls += 1
+        completion(fetchTagsResults.isEmpty
+            ? .success(["latest": "1.0.0", "next": "2.0.0"])
+            : fetchTagsResults.removeFirst())
     }
     func install(tag: String, completion: @escaping (Result<String, Error>) -> Void) { installCalls += 1 }
 }

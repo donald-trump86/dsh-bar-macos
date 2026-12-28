@@ -48,9 +48,14 @@ func tagRowPresentation(
     let options = state.options()
     let title = L(.installChannel)
 
+    // A failed probe has nothing to install but must not dead-end: the same
+    // action control becomes Retry so the user can probe again without
+    // closing and reopening the panel.
+    let failed = state.failure != nil
     let installing = installActivity != nil
     let button = installing ? L(.installingEllipsis)
-        : (state.isLoading ? L(.checkingEllipsis) : L(.installEllipsis))
+        : (state.isLoading ? L(.checkingEllipsis)
+            : (failed ? L(.retry) : L(.installEllipsis)))
 
     var titles = [String]()
     titles.reserveCapacity(options.count)
@@ -90,7 +95,7 @@ func tagRowPresentation(
         popupTitle: popupTitle,
         popupEnabled: !installing && !options.isEmpty,
         installButtonTitle: button,
-        installButtonEnabled: !installing && !options.isEmpty && (hasOtherChannel || allowsRetry),
+        installButtonEnabled: !installing && (failed || (!options.isEmpty && (hasOtherChannel || allowsRetry))),
         showsRestartNotice: pendingRestart && !installing
     )
 }
@@ -1257,6 +1262,12 @@ final class DashboardWindowController: NSWindowController, NSTextFieldDelegate {
     /// Confirm, run, report. Nothing here restarts the service or rolls back on
     /// failure — see the spec's "明确不做的事".
     @objc private func didClickInstallTag() {
+        // After a failed probe this button is Retry, not Install: probe again
+        // instead of looking at an empty popup selection.
+        if case .failed = tagProbeState {
+            loadTagOptions()
+            return
+        }
         guard let tag = tagPopup.selectedItem?.representedObject as? String,
               DshVersionController.validTag(tag),
               let command = DshVersionController.installCommand(forTag: tag) else { return }

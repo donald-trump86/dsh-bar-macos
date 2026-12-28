@@ -92,6 +92,7 @@ enum Localization {
         case searchingPath, checkingEllipsis, installEllipsis, installingEllipsis
         case installDoneRestartNotice, portChangedAppliesLater
         case tagProbeOffline, tagProbeTimedOut, tagProbeNotFound, tagProbeBadResponse
+        case retry
     }
 }
 
@@ -108,6 +109,7 @@ func L(_ key: Localization.Key, _ variables: [String: String] = [:]) -> String {
     case .installChannel:            return "Install Channel"
     case .portChangedAppliesLater:  return "portChangedAppliesLater"
     case .installChannelDesc:        return "installChannelDesc"
+    case .retry:                     return "Retry"
     default:                   return key.rawValue
     }
 }
@@ -173,8 +175,9 @@ let loading = tagRowPresentation(
 expect(loading.popupEnabled == false, "popup enabled while probing")
 expect(loading.installButtonEnabled == false, "install enabled while probing")
 
-// A failed probe explains itself and offers nothing to click. Each reason must
-// reach the user: "the dropdown is empty" is not an explanation, and the four
+// A failed probe explains itself and turns the single action control into
+// Retry: the row must not dead-end on a timeout. Each reason must still reach
+// the user: "the dropdown is empty" is not an explanation, and the four
 // failures need four different fixes.
 let failed = tagRowPresentation(
     state: .failed(.offline), installedTag: "latest", isRunning: false, pendingRestart: false
@@ -182,7 +185,9 @@ let failed = tagRowPresentation(
 expect(failed.description == "Could not reach the npm registry",
        "probe failure reason is not shown: \(failed.description)")
 expect(failed.popupEnabled == false, "popup enabled after a failed probe")
-expect(failed.installButtonEnabled == false, "install enabled after a failed probe")
+expect(failed.installButtonEnabled == true, "a failed probe offers no retry")
+expect(failed.installButtonTitle == "Retry",
+       "a failed probe must label the action Retry: \(failed.installButtonTitle)")
 expect(failed.showsRestartNotice == false, "a failed probe is not a pending install")
 let spokenReasons: [(ProbeFailure, String)] = [
     (.offline,     "Could not reach the npm registry"),
@@ -195,6 +200,8 @@ for (failure, spoken) in spokenReasons {
         state: .failed(failure), installedTag: "latest", isRunning: false, pendingRestart: false
     )
     expect(row.description == spoken, "\(failure) says \"\(row.description)\", not \"\(spoken)\"")
+    expect(row.installButtonEnabled && row.installButtonTitle == "Retry",
+           "\(failure) does not offer Retry")
 }
 
 // Tags that resolve to the same version are both marked installed and both stay
@@ -298,6 +305,8 @@ for state in [ProbeState.loading, .failed(.offline), twins] {
            "probe completion re-enabled an installing row")
     expect(!installing.showsRestartNotice, "old restart notice obscured the current install")
     expect(installing.description == "installingEllipsis", "probe obscured installation")
+    expect(installing.installButtonTitle == "installingEllipsis",
+           "a failed probe relabelled an active install as Retry")
 }
 
 // Cancellation can leave a partially written installation reporting the same version.
@@ -308,9 +317,9 @@ expect(retry.installButtonEnabled, "cancelled single-channel installation cannot
 let busyRetry = tagRowPresentation(state: retryState, installedTag: "latest", isRunning: false,
     pendingRestart: false, installActivity: activity, allowsRetry: true)
 expect(!busyRetry.installButtonEnabled, "retry bypasses active-install exclusion")
-let emptyRetry = tagRowPresentation(state: .failed(.offline), installedTag: nil, isRunning: false,
+let emptyRetry = tagRowPresentation(state: .loaded(tags: [:], installedVersion: nil), installedTag: nil, isRunning: false,
                                     pendingRestart: false, allowsRetry: true)
-expect(!emptyRetry.installButtonEnabled, "retry enabled without a usable channel")
+expect(!emptyRetry.installButtonEnabled, "install retry enabled without a usable channel")
 
 // After a successful install, the notice tells the user what to do next.
 let pending = tagRowPresentation(

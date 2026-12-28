@@ -35,7 +35,7 @@ final class Localization {
     /// Every user-facing string in the app.
     enum Key: String, CaseIterable {
         // Generic
-        case ok, cancel, copy, copied, done, close, reset, recheck, restartNow
+        case ok, cancel, copy, copied, done, close, reset, recheck, retry, restartNow
         case recording, windowTitlePreferences
         case hotKeyConflictTitle, hotKeyConflict
         case copyDiagnostics
@@ -252,6 +252,7 @@ final class Localization {
         .close: "Close",
         .reset: "Reset",
         .recheck: "Recheck",
+        .retry: "Retry",
         .restartNow: "Restart Now",
         .installEllipsis: "Install…",
         .checkingEllipsis: "Checking…",
@@ -560,6 +561,7 @@ final class Localization {
         .close: "关闭",
         .reset: "恢复默认",
         .recheck: "重新检测",
+        .retry: "重试",
         .restartNow: "立即重启",
         .installEllipsis: "安装…",
         .checkingEllipsis: "检测中…",
